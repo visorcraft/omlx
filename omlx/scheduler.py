@@ -81,11 +81,7 @@ from .exceptions import (
 from .lora_adapters import AdapterError, AdapterSwitch
 from .memory_monitor import _ane_prefill_transient_bytes, _prefill_scratch_requirements
 from .model_settings import is_qwen4_exp_model_type
-from .mongrelkv import (
-    MongrelKVError,
-    hydrate_omlx_prompt_cache,
-    validate_mongrelkv_model_compatibility,
-)
+from .mongrelkv import hydrate_omlx_prompt_cache
 from .patches.inkling2 import INKLING2_MODEL_TYPES
 from .patches.inkling2.kernels import (
     prefill_mask_elements as inkling2_prefill_mask_elements,
@@ -12726,15 +12722,22 @@ class Scheduler:
             request.skip_cache_store = True
             request.packed_prefill_excluded = True
             request._specprefill_enabled = False
-            try:
-                validate_mongrelkv_model_compatibility(
-                    self.model,
-                    request.mongrel_kv.loaded,
-                    pos_offset=request.mongrel_kv.pos_offset,
-                    num_prompt_tokens=request.num_prompt_tokens,
+            pos_offset = request.mongrel_kv.pos_offset
+            if (
+                isinstance(pos_offset, bool)
+                or not isinstance(pos_offset, int)
+                or pos_offset < 0
+            ):
+                raise InvalidRequestError(
+                    f"pos_offset must be a non-negative integer, got {pos_offset!r}",
+                    field="mongrel_kv",
                 )
-            except MongrelKVError as exc:
-                raise InvalidRequestError(str(exc), field="mongrel_kv") from exc
+            prompt_len = len(request.prompt_token_ids)
+            if pos_offset >= prompt_len:
+                raise InvalidRequestError(
+                    f"pos_offset ({pos_offset}) must be strictly less than prompt length ({prompt_len})",
+                    field="mongrel_kv",
+                )
         self._resolve_generation_prompt_start(request)
         self._resolve_system_prefix_end(request)
         if self.moe_offload_stats is not None:

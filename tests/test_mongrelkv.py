@@ -2304,6 +2304,318 @@ class TestOMLXMongrelKV(unittest.TestCase):
                 )
                 self.assertEqual(prep_ok.page.n_tokens, 4)
 
+    def test_host_load_and_staging_performance_invariants(self) -> None:
+        """Verify single-pass ingress validation, zero FP32 decode on MHSP/CHSP, batched finiteness, and vectorized indexer."""
+        from unittest import mock
+
+        import mongrelkv as canonical_mk
+        from omlx.mongrelkv import extract_omlx_mhsp_page
+
+        # 1. Single validate_mongrelkv_model_compatibility call across prepare -> add_request -> hydrate!
+        bmodel = _make_bolt_gemma4_model()
+        page_tokens = [4, 5, 6, 7]
+        mkkv_blob = _capture_bolt_mkkv_v2(bmodel, page_tokens)
+
+        class _FakeTok:
+            eos_token_id = 1
+            eos_token_ids = {1}
+
+            def encode(self, text: str) -> list[int]:
+                return [1, 2, 3, 4]
+
+            def decode(self, ids: list[int]) -> str:
+                return "ok"
+
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td)
+            (pdir / "bolt.mkkv").write_bytes(mkkv_blob)
+            orig_validate = omlx_mk.validate_mongrelkv_model_compatibility
+            val_calls = 0
+
+            def _counting_validate(*args, **kwargs):
+                nonlocal val_calls
+                val_calls += 1
+                return orig_validate(*args, **kwargs)
+
+            sched_cfg = SchedulerConfig(
+                max_num_seqs=2,
+                chunked_prefill=False,
+                decode_fairness=False,
+                model_name="bolt-perf-test",
+            )
+            scheduler = Scheduler(bmodel, _FakeTok(), sched_cfg)
+            try:
+                with mock.patch.object(
+                    omlx_mk,
+                    "validate_mongrelkv_model_compatibility",
+                    side_effect=_counting_validate,
+                ):
+                    prep = prepare_mongrelkv_injection(
+                        MongrelKVRequestOptions(page="bolt.mkkv", pos_offset=0),
+                        allowed_dir=pdir,
+                        model=bmodel,
+                        model_key="bolt-perf",
+                        num_prompt_tokens=4,
+                    )
+                    self.assertEqual(val_calls, 1)
+                    req = Request(
+                        request_id="mk-once",
+                        prompt=[10, 11, 12, 13],
+                        sampling_params=SamplingParams(max_tokens=1, temperature=0.0),
+                        mongrel_kv=prep,
+                        mongrel_kv_cache_salt=prep.cache_salt,
+                    )
+                    scheduler.add_request(req)
+                    self.assertEqual(val_calls, 1)
+                    hcache, rem, cached, _ = hydrate_omlx_prompt_cache(
+                        bmodel, [10, 11, 12, 13], prep
+                    )
+                    self.assertEqual(val_calls, 1)
+                    self.assertEqual(cached, len(page_tokens))
+                    self.assertEqual(rem, [10, 11, 12, 13])
+            finally:
+                scheduler.shutdown()
+
+        # 2. MHSP (F16 & Q8_0, n_pos=72 ring wrap + n_pos=2 n_pool=0) and CHSP (Q8_0) MUST NOT call
+        #    decode_hybrid_kv_tensor during validation OR hydration, and MUST match exact numeric parity!
+        qmodel = _DummyQwen4Model()
+        rng = np.random.default_rng(123)
+        for n_pos, kv_type in (
+            (72, Qwen4KvType.F16),
+            (72, Qwen4KvType.Q8_0),
+            (2, Qwen4KvType.Q8_0),
+        ):
+            stride = 4
+            n_pool = n_pos // stride
+            k_arr = rng.normal(0, 0.5, (n_pos, 2, 32)).astype(np.float32)
+            v_arr = rng.normal(0, 0.5, (n_pos, 2, 32)).astype(np.float32)
+            ring = rng.normal(0, 0.25, (MHSP_INDEXER_RING_ENTRIES, 16)).astype(np.float32)
+            pooled = rng.normal(0, 0.25, (n_pool, 16)).astype(np.float32)
+            qtok = np.asarray([1 + (i % 60) for i in range(n_pos)], dtype=np.int32)
+            qpage = Qwen4StatePage(
+                envelope=HybridEnvelope(
+                    magic=MHSP_MAGIC,
+                    version=1,
+                    flags=0,
+                    header_bytes=HYBRID_ENVELOPE_BYTES + 76,
+                    payload_bytes=0,
+                    n_pos=n_pos,
+                    tmax=128,
+                    model_fingerprint=_fp(0x11),
+                    tokenizer_fingerprint=_fp(0x22),
+                    adapter_fingerprint=_fp(0x33),
+                    prefix_token_sha256=_tok_sha(qtok),
+                ),
+                header=Qwen4Header(
+                    hidden=32,
+                    n_layers=2,
+                    n_qsa=1,
+                    n_gdn=1,
+                    n_kv_heads=2,
+                    head_dim=32,
+                    idx_hd=16,
+                    idx_kpool=stride,
+                    ple_index=1,
+                    hc=2,
+                    gdn_nk=2,
+                    gdn_nv=2,
+                    gdn_dk=8,
+                    gdn_dv=8,
+                    gdn_dconv=4,
+                    ple_conv_k=3,
+                    ple_ngram=3,
+                    vocab=64,
+                    kv_type=kv_type,
+                    has_mtp=0,
+                ),
+                layers=(
+                    Qwen4LayerState(
+                        row=Qwen4LayerRow(
+                            layer_id=0,
+                            layer_type=2,
+                            presence=MHSP_PRESENCE_KV | MHSP_PRESENCE_INDEXER,
+                            pool_stride=stride,
+                            n_pool=n_pool,
+                        ),
+                        k_bytes=encode_hybrid_kv_tensor(k_arr, kv_type),
+                        v_bytes=encode_hybrid_kv_tensor(v_arr, kv_type),
+                        indexer=Qwen4IndexerState(ring=ring, pooled_keys=pooled),
+                    ),
+                    Qwen4LayerState(
+                        row=Qwen4LayerRow(
+                            layer_id=1,
+                            layer_type=1,
+                            presence=MHSP_PRESENCE_CONV | MHSP_PRESENCE_GDN,
+                            pool_stride=1,
+                            n_pool=n_pos,
+                        ),
+                        gdn=Qwen4GdnState(
+                            conv_state=np.ones((3, 48), dtype=np.float32) * 0.1,
+                            state=np.ones((2, 8, 8), dtype=np.float32) * 0.2,
+                        ),
+                    ),
+                ),
+                ple_conv=np.ones((2, 3, 2, 32), dtype=np.float32) * 0.05,
+                tok_hist=qtok,
+                last_h_nextn=np.zeros((2, 32), dtype=np.float32),
+            )
+            mhsp_blob = encode_mhsp(qpage, quant=HybridRecurrentQuant.INT8_G32)
+            parsed_q = parse_mhsp(mhsp_blob)
+            exp_k = canonical_mk.decode_hybrid_kv_tensor(
+                parsed_q.layers[0].k_bytes, kv_type, (n_pos, 2, 32)
+            )
+            exp_v = canonical_mk.decode_hybrid_kv_tensor(
+                parsed_q.layers[0].v_bytes, kv_type, (n_pos, 2, 32)
+            )
+            prep_q = omlx_mk.PreparedMongrelKVInjection(
+                loaded=omlx_mk.LoadedMongrelKVPage(
+                    page=parsed_q,
+                    crc32=compute_crc32(mhsp_blob),
+                    sha256=compute_sha256_hex(mhsp_blob),
+                    nbytes=len(mhsp_blob),
+                    manifest=None,
+                    source_path=Path("q.mhsp"),
+                ),
+                pos_offset=0,
+                cache_salt="mongrelkv:q",
+                page_ref="q.mhsp",
+            )
+            with mock.patch.object(
+                canonical_mk,
+                "decode_hybrid_kv_tensor",
+                side_effect=AssertionError("must not decode full FP32 KV on host"),
+            ):
+                validate_mongrelkv_model_compatibility(qmodel, prep_q.loaded)
+                qcache, _, qcached, _ = hydrate_omlx_prompt_cache(
+                    qmodel, [10, 11], prep_q
+                )
+            self.assertEqual(qcached, n_pos)
+            got_k = np.asarray(qcache[0][0].keys[0, :, :n_pos, :].astype(mx.float32))
+            got_v = np.asarray(qcache[0][0].values[0, :, :n_pos, :].astype(mx.float32))
+            np.testing.assert_allclose(got_k, np.transpose(exp_k, (1, 0, 2)), atol=1e-6)
+            np.testing.assert_allclose(got_v, np.transpose(exp_v, (1, 0, 2)), atol=1e-6)
+
+            # Verify exact vectorized ring tail & pooled_keys placement and round-trip extraction!
+            raw_k = np.asarray(qcache[0][1].keys[0, 0, :n_pos, :].astype(mx.float32))
+            blk_v = np.asarray(qcache[0][1].values[0, 0, :n_pos, :].astype(mx.float32))
+            ring_start = max(0, n_pos - MHSP_INDEXER_RING_ENTRIES)
+            for p in range(n_pos):
+                if p < ring_start:
+                    np.testing.assert_array_equal(raw_k[p], np.zeros(16, dtype=np.float32))
+                else:
+                    np.testing.assert_allclose(raw_k[p], ring[p & 63], atol=1e-6)
+            for blk in range(n_pool):
+                np.testing.assert_allclose(
+                    blk_v[(blk + 1) * stride - 1], pooled[blk], atol=1e-6
+                )
+            re_blob = extract_omlx_mhsp_page(qmodel, qcache, qtok.tolist(), kv_type=kv_type)
+            re_parsed = parse_mhsp(re_blob)
+            np.testing.assert_allclose(
+                re_parsed.layers[0].indexer.pooled_keys, pooled, atol=1e-6
+            )
+            for p in range(ring_start, n_pos):
+                np.testing.assert_allclose(
+                    re_parsed.layers[0].indexer.ring[p & 63], ring[p & 63], atol=1e-6
+                )
+
+        # 3. Batched finiteness check catches float16 overflow BEFORE mutating any cache entry!
+        f16_qmodel = _DummyQwen4Model()
+        f16_qmodel.embed_tokens.weight = mx.zeros((64, 32), dtype=mx.float16)
+        overflow_k = np.full((4, 2, 32), 70000.0, dtype=np.float32)
+        overflow_q8 = encode_hybrid_kv_tensor(overflow_k, Qwen4KvType.Q8_0)
+        qtok4 = np.arange(1, 5, dtype=np.int32)
+        ov_page = Qwen4StatePage(
+            envelope=HybridEnvelope(
+                magic=MHSP_MAGIC,
+                version=1,
+                flags=0,
+                header_bytes=HYBRID_ENVELOPE_BYTES + 76,
+                payload_bytes=0,
+                n_pos=4,
+                tmax=64,
+                model_fingerprint=_fp(0x11),
+                tokenizer_fingerprint=_fp(0x22),
+                adapter_fingerprint=_fp(0x33),
+                prefix_token_sha256=_tok_sha(qtok4),
+            ),
+            header=Qwen4Header(
+                hidden=32,
+                n_layers=2,
+                n_qsa=1,
+                n_gdn=1,
+                n_kv_heads=2,
+                head_dim=32,
+                idx_hd=16,
+                idx_kpool=4,
+                ple_index=1,
+                hc=2,
+                gdn_nk=2,
+                gdn_nv=2,
+                gdn_dk=8,
+                gdn_dv=8,
+                gdn_dconv=4,
+                ple_conv_k=3,
+                ple_ngram=3,
+                vocab=64,
+                kv_type=Qwen4KvType.Q8_0,
+                has_mtp=0,
+            ),
+            layers=(
+                Qwen4LayerState(
+                    row=Qwen4LayerRow(
+                        layer_id=0,
+                        layer_type=2,
+                        presence=MHSP_PRESENCE_KV | MHSP_PRESENCE_INDEXER,
+                        pool_stride=4,
+                        n_pool=1,
+                    ),
+                    k_bytes=overflow_q8,
+                    v_bytes=encode_hybrid_kv_tensor(
+                        np.zeros((4, 2, 32), dtype=np.float32), Qwen4KvType.Q8_0
+                    ),
+                    indexer=Qwen4IndexerState(
+                        ring=np.zeros((MHSP_INDEXER_RING_ENTRIES, 16), dtype=np.float32),
+                        pooled_keys=np.zeros((1, 16), dtype=np.float32),
+                    ),
+                ),
+                Qwen4LayerState(
+                    row=Qwen4LayerRow(
+                        layer_id=1,
+                        layer_type=1,
+                        presence=MHSP_PRESENCE_CONV | MHSP_PRESENCE_GDN,
+                        pool_stride=1,
+                        n_pool=4,
+                    ),
+                    gdn=Qwen4GdnState(
+                        conv_state=np.zeros((3, 48), dtype=np.float32),
+                        state=np.zeros((2, 8, 8), dtype=np.float32),
+                    ),
+                ),
+            ),
+            ple_conv=np.zeros((2, 3, 2, 32), dtype=np.float32),
+            tok_hist=qtok4,
+            last_h_nextn=np.zeros((2, 32), dtype=np.float32),
+        )
+        ov_blob = encode_mhsp(ov_page, quant=HybridRecurrentQuant.FP32)
+        ov_parsed = parse_mhsp(ov_blob)
+        with self.assertRaises(MongrelKVCompatibilityError):
+            validate_mongrelkv_model_compatibility(f16_qmodel, ov_parsed)
+        ov_prep = omlx_mk.PreparedMongrelKVInjection(
+            loaded=omlx_mk.LoadedMongrelKVPage(
+                page=ov_parsed,
+                crc32=compute_crc32(ov_blob),
+                sha256=compute_sha256_hex(ov_blob),
+                nbytes=len(ov_blob),
+                manifest=None,
+                source_path=Path("ov.mhsp"),
+            ),
+            pos_offset=0,
+            cache_salt="mongrelkv:ov",
+            page_ref="ov.mhsp",
+        )
+        with self.assertRaises(MongrelKVCompatibilityError):
+            hydrate_omlx_prompt_cache(f16_qmodel, [10, 11], ov_prep)
+
 
 if __name__ == "__main__":
     unittest.main()
