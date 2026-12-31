@@ -2616,6 +2616,78 @@ class TestOMLXMongrelKV(unittest.TestCase):
         with self.assertRaises(MongrelKVCompatibilityError):
             hydrate_omlx_prompt_cache(f16_qmodel, [10, 11], ov_prep)
 
+    def test_gemma4_30l_60l_e2b_scope8_generic_global_and_24l_fail_closed(self):
+        import tempfile
+        from types import SimpleNamespace
+        from omlx.mongrelkv import (
+            _encode_mkkv_scope8_compat,
+            _load_mongrelkv_page_compat,
+            describe_omlx_mongrelkv_capabilities,
+            validate_mongrelkv_model_compatibility,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            tp = Path(td)
+            for n_layers, n_shared, nkv, lids, ver in (
+                (30, 0, 2, (5, 11, 17, 23, 29), 2),
+                (60, 0, 4, (5, 11, 17, 23, 29, 35, 41, 47, 53, 59), 1),
+                (35, 20, 1, (4, 9, 14), 2),
+            ):
+                layers = [
+                    SimpleNamespace(
+                        layer_type="full_attention" if i in lids else "sliding_attention",
+                        self_attn=SimpleNamespace(
+                            is_sliding=(i not in lids),
+                            n_kv_heads=nkv if i in lids else nkv * 4,
+                            head_dim=512 if i in lids else 256,
+                        ),
+                    )
+                    for i in range(n_layers)
+                ]
+                model = SimpleNamespace(
+                    model_type="gemma4",
+                    layers=layers,
+                    args=SimpleNamespace(num_kv_shared_layers=n_shared, model_type="gemma4"),
+                )
+                caps = describe_omlx_mongrelkv_capabilities(model)
+                self.assertTrue(caps.supports_mkkv)
+                self.assertIn("generic_global", caps.supported_mkkv_scopes)
+                lmap = {
+                    lid: (
+                        np.ones((4, nkv, 512), dtype=np.float32),
+                        np.ones((4, nkv, 512), dtype=np.float32) * 0.5,
+                    )
+                    for lid in lids
+                }
+                wire = _encode_mkkv_scope8_compat(
+                    version=ver,
+                    n_tokens=4,
+                    n_kv_heads=nkv,
+                    layers_kv=lmap,
+                    quant="bf16",
+                    layer_quants={lid: "bf16" for lid in lids},
+                )
+                p = tp / f"g4_{n_layers}.mkkv"
+                p.write_bytes(wire)
+                loaded = _load_mongrelkv_page_compat(p.name, allowed_dir=tp)
+                self.assertEqual(loaded.page.scope, "generic_global")
+                validate_mongrelkv_model_compatibility(model, loaded, pos_offset=0)
+                if n_layers in (30, 60):
+                    l24 = {lid: lmap[lid] for lid in (5, 11, 17, 23)}
+                    w24 = encode_mkkv_v1(
+                        scope="fa_5_11_17_23",
+                        quant="bf16",
+                        n_tokens=4,
+                        layers_kv=l24,
+                        n_kv_heads=nkv,
+                        strict_bolt_geometry=False,
+                    )
+                    p24 = tp / f"g4_24_for_{n_layers}.mkkv"
+                    p24.write_bytes(w24)
+                    loaded24 = _load_mongrelkv_page_compat(p24.name, allowed_dir=tp)
+                    with self.assertRaises(MongrelKVCompatibilityError):
+                        validate_mongrelkv_model_compatibility(model, loaded24, pos_offset=0)
+
 
 if __name__ == "__main__":
     unittest.main()
