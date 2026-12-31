@@ -283,10 +283,17 @@ class Request:
 
     @property
     def vlm_extra_keys_for_cache(self) -> Optional[Tuple[str, ...]]:
-        """LoRA adapter and whole-request image hash wrapped as extra_keys tuple."""
+        """LoRA adapter, image hash, and MongrelKV isolation salt as extra_keys tuple."""
+        keys: Tuple[str, ...] = self.lora_cache_keys or ()
         if self.vlm_image_hash:
-            return (*(self.lora_cache_keys or ()), self.vlm_image_hash)
-        return self.lora_cache_keys
+            keys = (*keys, self.vlm_image_hash)
+        if self.mongrel_kv is not None:
+            mk_salt = self.mongrel_kv_cache_salt or getattr(
+                self.mongrel_kv, "cache_salt", None
+            )
+            if mk_salt:
+                keys = (*keys, str(mk_salt))
+        return keys or None
 
     @property
     def vlm_extra_key_token_start_for_cache(self) -> Optional[int]:

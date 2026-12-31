@@ -81,7 +81,7 @@ from .exceptions import (
 from .lora_adapters import AdapterError, AdapterSwitch
 from .memory_monitor import _ane_prefill_transient_bytes, _prefill_scratch_requirements
 from .model_settings import is_qwen4_exp_model_type
-from .mongrelkv import hydrate_omlx_prompt_cache
+from .mongrelkv import hydrate_omlx_prompt_cache, is_complete_pure_gqa_mongrelkv
 from .patches.inkling2 import INKLING2_MODEL_TYPES
 from .patches.inkling2.kernels import (
     prefill_mask_elements as inkling2_prefill_mask_elements,
@@ -12316,6 +12316,38 @@ class Scheduler:
             request_id=request_id,
         )
 
+    def _mongrel_kv_is_pure_gqa(self, request: Request) -> bool:
+        mk = request.mongrel_kv
+        if mk is None:
+            return False
+        flag = getattr(mk, "is_pure_gqa", None)
+        if isinstance(flag, bool):
+            return flag
+        return is_complete_pure_gqa_mongrelkv(self.model, getattr(mk, "page", None))
+
+    def _mongrel_kv_requires_solo(self, request: Request) -> bool:
+        return request.mongrel_kv is not None and not self._mongrel_kv_is_pure_gqa(
+            request
+        )
+
+    @staticmethod
+    def _mongrel_kv_cache_tokens(
+        request: Request, output_tokens: list[int] | tuple[int, ...] | None = None
+    ) -> list[int]:
+        mk = request.mongrel_kv
+        prompt_tokens = list(request.prompt_token_ids or ())
+        if mk is None:
+            return prompt_tokens + (list(output_tokens) if output_tokens else [])
+        pos_offset = int(mk.pos_offset)
+        page_n = int(mk.page.n_tokens)
+        extra = list(output_tokens) if output_tokens else []
+        return (
+            prompt_tokens[:pos_offset]
+            + [0] * page_n
+            + prompt_tokens[pos_offset:]
+            + extra
+        )
+
     def _prepare_prefix_cache_for_request(
         self, request: Request, admitted: int = 0
     ) -> None:
@@ -12332,27 +12364,122 @@ class Scheduler:
                     "MongrelKV injection is not supported with multimodal media inputs",
                     field="mongrel_kv",
                 )
-            request.bypass_prefix_cache = True
-            request.skip_cache_store = True
+            is_pure_gqa = self._mongrel_kv_is_pure_gqa(request)
             request.packed_prefill_excluded = True
             request._specprefill_enabled = False
+            if not is_pure_gqa:
+                request.bypass_prefix_cache = True
+                request.skip_cache_store = True
+
+            # I4: Pure-GQA MKKV can reuse & slice-inject from salted block_aware_cache.
+            reconstructed = None
+            matched_block_table = None
+            prefix_cache = (
+                self._prefix_cache_for(request)
+                if (
+                    is_pure_gqa
+                    and not request.bypass_prefix_cache
+                    and not self._model_has_unreconstructible_cache()
+                )
+                else None
+            )
+            if prefix_cache is not None:
+                if request.block_table is not None:
+                    prefix_cache.release_cache(request.request_id)
+                    request.block_table = None
+                cache_tokens = self._mongrel_kv_cache_tokens(request)
+                block_table, _ = prefix_cache.fetch_cache(
+                    request.request_id,
+                    cache_tokens,
+                    extra_keys=request.vlm_extra_keys_for_cache,
+                    record_stats=False,
+                )
+                if block_table and block_table.num_tokens > 0:
+                    bypass_hot_cache = self._bypass_hot_cache_under_pressure()
+                    reconstructed = prefix_cache.reconstruct_cache(
+                        block_table,
+                        promote_to_hot_cache=not bypass_hot_cache,
+                    )
+                    if reconstructed:
+                        restore_cache = getattr(self.model, "restore_cache", None)
+                        if restore_cache is not None:
+                            reconstructed = restore_cache(reconstructed)
+                        matched_block_table = block_table
+                    else:
+                        if self.paged_cache_manager is not None:
+                            self.paged_cache_manager.delete_block_table(
+                                request.request_id
+                            )
+                        reconstructed = None
+
+            pos_offset = int(request.mongrel_kv.pos_offset)
+            page_n = int(request.mongrel_kv.page.n_tokens)
+            if (
+                reconstructed is not None
+                and matched_block_table is not None
+                and matched_block_table.num_tokens >= pos_offset + page_n
+            ):
+                matched = int(matched_block_table.num_tokens)
+                matched_suffix = matched - pos_offset - page_n
+                remaining_tokens = list(
+                    request.prompt_token_ids[pos_offset + matched_suffix :]
+                )
+                cached_tokens = matched
+                if len(remaining_tokens) == 0 and cached_tokens > 0:
+                    if self._trim_prompt_cache_for_generation(reconstructed):
+                        cached_tokens = max(0, cached_tokens - 1)
+                        remaining_tokens = list(request.prompt_token_ids[-1:])
+                    else:
+                        if self.paged_cache_manager is not None:
+                            self.paged_cache_manager.delete_block_table(
+                                request.request_id
+                            )
+                        reconstructed = None
+                        matched_block_table = None
+                if reconstructed is not None and matched_block_table is not None:
+                    request.prompt_cache = reconstructed
+                    request.remaining_tokens = remaining_tokens
+                    request.cached_tokens = cached_tokens
+                    request.block_table = matched_block_table
+                    request.shared_prefix_blocks = len(matched_block_table.block_ids)
+                    request.pending_prefix_cache_tokens = cached_tokens
+                    self._prefix_cache_prepared.add(request.request_id)
+                    logger.info(
+                        "MongrelKV salted block_aware_cache hit for %s: "
+                        "cached=%d remaining=%d blocks=%d",
+                        request.request_id,
+                        cached_tokens,
+                        len(remaining_tokens),
+                        request.shared_prefix_blocks,
+                    )
+                    return
+
             prompt_cache, remaining_tokens, cached_tokens, summary = (
                 hydrate_omlx_prompt_cache(
                     self.model,
                     request.prompt_token_ids,
                     request.mongrel_kv,
+                    prompt_cache=reconstructed,
                 )
             )
             request.prompt_cache = prompt_cache
             request.remaining_tokens = remaining_tokens
             request.cached_tokens = cached_tokens
-            request.block_table = None
-            request.shared_prefix_blocks = 0
-            request.pending_prefix_cache_tokens = None
+            request.block_table = matched_block_table
+            request.shared_prefix_blocks = (
+                len(matched_block_table.block_ids)
+                if matched_block_table is not None
+                else 0
+            )
+            request.pending_prefix_cache_tokens = (
+                int(matched_block_table.num_tokens)
+                if matched_block_table is not None
+                else None
+            )
             self._prefix_cache_prepared.add(request.request_id)
             logger.info(
                 "MongrelKV hydration for %s: format=%s tokens=%d pos_offset=%d "
-                "layers=%s untouched_swa=%d recurrent=%d",
+                "layers=%s untouched_swa=%d recurrent=%d partial_overlap=%s",
                 request.request_id,
                 summary.format,
                 summary.n_tokens,
@@ -12360,6 +12487,7 @@ class Scheduler:
                 summary.populated_layers,
                 len(summary.untouched_swa_layers),
                 len(summary.recurrent_layers),
+                summary.extra_metadata.get("partial_overlap", False),
             )
             return
 
@@ -12729,8 +12857,9 @@ class Scheduler:
                     "MongrelKV injection is not supported with multimodal media inputs",
                     field="mongrel_kv",
                 )
-            request.bypass_prefix_cache = True
-            request.skip_cache_store = True
+            if not self._mongrel_kv_is_pure_gqa(request):
+                request.bypass_prefix_cache = True
+                request.skip_cache_store = True
             request.packed_prefill_excluded = True
             request._specprefill_enabled = False
             pos_offset = request.mongrel_kv.pos_offset
@@ -13939,6 +14068,7 @@ class Scheduler:
             self.block_aware_cache is not None
             and not self._admission_paused
             and not getattr(request, "skip_cache_store", False)
+            and request.mongrel_kv is None
             and request.specprefill_indices is None
             and not self._model_has_unreconstructible_cache()
         )
@@ -14743,12 +14873,12 @@ class Scheduler:
         batch_vlm_status: bool | None = None
         # Track SpecPrefill: these requests must be alone (RoPE patching affects whole model)
         batch_specprefill_status: bool | None = None
-        # Track MongrelKV: keep sparse/hybrid injected requests strictly solo
-        # and isolated from live running/prefilling/waiting standard rows.
-        batch_mongrel_kv_status: bool | None = None
-        active_has_mongrel_kv = any(
-            r.mongrel_kv is not None for r in self.running.values()
-        ) or any(r.mongrel_kv is not None for r in self.prefilling)
+        # Track MongrelKV: isolate ONLY sparse SWA / hybrid MHSP/CHSP requests solo;
+        # complete pure-GQA MKKV requests batch concurrently (I5).
+        batch_solo_mongrel_kv: bool | None = None
+        active_has_solo_mongrel_kv = any(
+            self._mongrel_kv_requires_solo(r) for r in self.running.values()
+        ) or any(self._mongrel_kv_requires_solo(r) for r in self.prefilling)
         pinned = next(iter(self.running.values()), None) or (
             self.prefilling[0] if self.prefilling else None
         )
@@ -14858,15 +14988,15 @@ class Scheduler:
                     break
 
             request = self.waiting[0]
-            request_is_mongrel_kv = request.mongrel_kv is not None
-            if active_has_mongrel_kv or (
-                request_is_mongrel_kv
+            request_requires_solo_mk = self._mongrel_kv_requires_solo(request)
+            if active_has_solo_mongrel_kv or (
+                request_requires_solo_mk
                 and (len(scheduled) > 0 or self.running or self.prefilling)
             ):
                 break
-            if batch_mongrel_kv_status is not None and (
-                batch_mongrel_kv_status != request_is_mongrel_kv
-                or request_is_mongrel_kv
+            if batch_solo_mongrel_kv is not None and (
+                batch_solo_mongrel_kv != request_requires_solo_mk
+                or request_requires_solo_mk
             ):
                 break
             if pinned is not None and request.adapter != pinned.adapter:
@@ -15026,20 +15156,20 @@ class Scheduler:
                 )
                 break
 
-            request_is_mongrel_kv = request.mongrel_kv is not None
-            if active_has_mongrel_kv or (
-                request_is_mongrel_kv
+            request_requires_solo_mk = self._mongrel_kv_requires_solo(request)
+            if active_has_solo_mongrel_kv or (
+                request_requires_solo_mk
                 and (len(scheduled) > 0 or self.running or self.prefilling)
             ):
                 self.waiting.appendleft(request)
                 break
-            if batch_mongrel_kv_status is None:
-                batch_mongrel_kv_status = request_is_mongrel_kv
-                if request_is_mongrel_kv:
-                    active_has_mongrel_kv = True
+            if batch_solo_mongrel_kv is None:
+                batch_solo_mongrel_kv = request_requires_solo_mk
+                if request_requires_solo_mk:
+                    active_has_solo_mongrel_kv = True
             elif (
-                batch_mongrel_kv_status != request_is_mongrel_kv
-                or request_is_mongrel_kv
+                batch_solo_mongrel_kv != request_requires_solo_mk
+                or request_requires_solo_mk
             ):
                 self.waiting.appendleft(request)
                 break
@@ -16176,9 +16306,13 @@ class Scheduler:
                         getattr(request, "skip_cache_store", False)
                         or self._model_has_unreconstructible_cache()
                     )
-                    if skip_store or (
-                        hasattr(request, "_extracted_cache")
-                        and request._extracted_cache is not None
+                    if (
+                        skip_store
+                        or request.mongrel_kv is not None
+                        or (
+                            hasattr(request, "_extracted_cache")
+                            and request._extracted_cache is not None
+                        )
                     ):
                         prompt_boundary_store = None
                     else:
@@ -16201,9 +16335,14 @@ class Scheduler:
                         try:
                             # Requeue folds the first outputs into the prompt.
                             folded = _request_count(request, "requeued_output_tokens")
-                            full_token_sequence = list(request.prompt_token_ids) + list(
-                                request.output_token_ids[folded:]
-                            )
+                            if request.mongrel_kv is not None:
+                                full_token_sequence = self._mongrel_kv_cache_tokens(
+                                    request, request.output_token_ids[folded:]
+                                )
+                            else:
+                                full_token_sequence = list(request.prompt_token_ids) + list(
+                                    request.output_token_ids[folded:]
+                                )
 
                             cache_token_start = None
                             if prompt_boundary_store is not None:
@@ -16217,6 +16356,10 @@ class Scheduler:
                             else:
                                 if _output_tokens_cacheable(request):
                                     cacheable_sequence = full_token_sequence
+                                elif request.mongrel_kv is not None:
+                                    cacheable_sequence = self._mongrel_kv_cache_tokens(
+                                        request
+                                    )
                                 else:
                                     # <think> output is stripped before the next
                                     # turn, so it can never prefix-match.

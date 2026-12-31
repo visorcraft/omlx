@@ -286,6 +286,7 @@ from .mongrelkv import (
     reject_unsupported_mongrel_kv_fields,
     resolve_mongrel_kv_hmac_key,
     validate_chat_system_messages,
+    warmup_mongrelkv_mlx,
 )
 from .patches.inkling2 import INKLING2_MODEL_TYPES
 from .patches.inkling2.grammar import compile_answer_grammar
@@ -2530,8 +2531,8 @@ def _prepare_mongrel_kv_kwargs(
     )
     return {
         "mongrel_kv": prepared,
-        "bypass_prefix_cache": True,
-        "skip_cache_store": True,
+        "bypass_prefix_cache": not prepared.is_pure_gqa,
+        "skip_cache_store": not prepared.is_pure_gqa,
     }
 
 
@@ -2941,6 +2942,12 @@ def init_server(
     _server_state.api_key = api_key
     _server_state.global_settings = global_settings
     _server_state.mongrel_kv_hmac_key = mongrel_kv_hmac_key
+    _cache_cfg = getattr(global_settings, "cache", None) if global_settings is not None else None
+    if getattr(_cache_cfg, "mongrel_kv_dir", None) or mongrel_kv_hmac_key is not None:
+        try:
+            warmup_mongrelkv_mlx()
+        except Exception as exc:
+            logger.debug("MongrelKV MLX startup warmup skipped: %s", exc)
     _server_state.bind_host = (
         global_settings.server.host if global_settings is not None else None
     )
@@ -5330,7 +5337,8 @@ async def create_completion(
                     "MongrelKV injection supports a single prompt per /v1/completions request",
                     field="mongrel_kv",
                 )
-            mongrel_kv_kwargs = _prepare_mongrel_kv_kwargs(
+            mongrel_kv_kwargs = await asyncio.to_thread(
+                _prepare_mongrel_kv_kwargs,
                 request,
                 engine,
                 resolved_model=resolved_model,
@@ -6054,7 +6062,8 @@ async def create_chat_completion(
             **chat_kwargs,
         )
         chat_kwargs.update(
-            _prepare_mongrel_kv_kwargs(
+            await asyncio.to_thread(
+                _prepare_mongrel_kv_kwargs,
                 request,
                 engine,
                 resolved_model=resolved_model,
@@ -9107,7 +9116,8 @@ async def create_anthropic_message(
             **chat_kwargs,
         )
         chat_kwargs.update(
-            _prepare_mongrel_kv_kwargs(
+            await asyncio.to_thread(
+                _prepare_mongrel_kv_kwargs,
                 request,
                 engine,
                 resolved_model=resolved_model,

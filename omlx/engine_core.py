@@ -846,7 +846,7 @@ class EngineCore:
         if sampling_params is None:
             sampling_params = SamplingParams()
 
-        if mongrel_kv is not None:
+        if mongrel_kv is not None and not getattr(mongrel_kv, "is_pure_gqa", False):
             skip_cache_store = True
             bypass_prefix_cache = True
 
