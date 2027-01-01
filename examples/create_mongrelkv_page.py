@@ -19,7 +19,22 @@ Example:
         --last-layer-q8
 
 Serve with oMLX:
-    omlx serve --model-dir /path/to/models --mongrel-kv-dir ./mongrelkv_pages
+    omlx serve --model-dir /path/to/models \\
+        --enable-mongrel-kv-dir ./mongrelkv_pages \\
+        --mongrel-kv-profiles ./profiles.json
+
+DeepSeek MLA (scope_id=9, 512 c_KV + 64 k_pe = 576d, RoPE-rebase-safe FWHT):
+    python3 examples/create_mongrelkv_page.py \\
+        --model /path/to/mlx-deepseek \\
+        --out-dir ./mongrelkv_pages \\
+        --stem project_mem \\
+        --text-file ./project_mem.txt \\
+        --scope generic_mla \\
+        --quant mla_int4_g32_fwht_b512
+
+Clients may inject pages via request body (single ``mongrel_kv.page`` or
+multi-page ``mongrel_kv.pages``), opt-in ``X-Mongrel-KV-Page`` HTTP header,
+or virtual model aliases defined in ``--mongrel-kv-profiles``.
 """
 
 from __future__ import annotations
@@ -216,6 +231,7 @@ def build_canonical_manifest(
     tokenizer_fingerprint: str = "0" * 64,
     system_prompt: str | None = None,
     hmac_key: bytes | None = None,
+    mla_split: tuple[int, int] | None = None,
 ) -> dict[str, Any]:
     """Build a canonical closed-schema ``MemoryPageManifest`` matching oMLX verification."""
     from mongrelkv import (
@@ -242,6 +258,11 @@ def build_canonical_manifest(
         dtype_name = "int4"
         quant_name = "int4_g32"
 
+    position_contract = (
+        f"engine_post_rope:mla_{mla_split[0]}_{mla_split[1]}"
+        if parsed.is_mla and mla_split is not None
+        else "engine_post_rope"
+    )
     manifest: dict[str, Any] = {
         "memory_id": 1,
         "revision_id": 1,
@@ -265,7 +286,7 @@ def build_canonical_manifest(
         "shape": [len(parsed.layers), parsed.n_tokens, parsed.n_kv_heads],
         "dtype": dtype_name,
         "quantization": quant_name,
-        "position_contract": "engine_post_rope",
+        "position_contract": position_contract,
         "payload_reference": payload_reference,
         "checksum": compute_combined_page_checksum(raw_bytes, mkkv_bytes),
         "enable_thinking": False,
@@ -365,6 +386,16 @@ def create_mongrelkv_page_bundle(
     raw_name = f"{clean_stem}.raw"
     manifest_name = f"{clean_stem}.manifest.json"
 
+    mla_split: tuple[int, int] | None = None
+    if eff_scope == "generic_mla" and caps.mla_layers:
+        from omlx.mongrelkv import _get_mla_layer_dims, _get_model_layers
+
+        m_layers = _get_model_layers(model)
+        if m_layers:
+            mla_split = _get_mla_layer_dims(
+                getattr(m_layers[caps.mla_layers[0]], "self_attn", None)
+            )
+
     manifest = build_canonical_manifest(
         raw_bytes=raw_bytes,
         mkkv_bytes=mkkv_bytes,
@@ -376,6 +407,7 @@ def create_mongrelkv_page_bundle(
         tokenizer_fingerprint=tok_fp,
         system_prompt=system_prompt,
         hmac_key=hmac_key,
+        mla_split=mla_split,
     )
 
     out_root = out_dir.expanduser().resolve()
@@ -468,15 +500,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         help=(
-            "MKKV layer scope (e.g. generic_global, fa_5_11_17_23, fa_plus_22, full_0_23). "
+            "MKKV layer scope (e.g. generic_global, generic_mla, fa_5_11_17_23, fa_plus_22, full_0_23). "
             "Defaults to the model's preferred scope."
         ),
     )
     parser.add_argument(
         "--quant",
-        choices=("bf16", "int8_g32", "int4_g32"),
+        choices=(
+            "bf16",
+            "int8_g32",
+            "int4_g32",
+            "k_int8_v_int4_g32_fwht",
+            "k_int4_v_int4_g32_fwht",
+            "mla_int4_g32_fwht",
+            "mla_int4_g32_fwht_b512",
+        ),
         default="int4_g32",
-        help="Base KV tensor quantization format (default: int4_g32).",
+        help="Base KV/MLA tensor quantization format (default: int4_g32).",
     )
     parser.add_argument(
         "--version",

@@ -27,6 +27,7 @@ import logging
 import math
 import os
 import shutil
+import stat
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -456,6 +457,8 @@ class CacheSettings:
     # Opt-in allowlisted directory for MongrelKV binary memory pages.
     # None disables disk page loading (fail closed).
     mongrel_kv_dir: str | None = None
+    # Opt-in JSON file mapping virtual model aliases to MongrelKV page profiles.
+    mongrel_kv_profiles: str | None = None
     # Reuse Apple's AOT-compiled ANE programs across server restarts
     # (OMLX_QWEN35_ANE_COMPILE_CACHE=1). The native gate reads the env var
     # once, at the first ANE compile, so a change applies on restart.
@@ -574,6 +577,8 @@ class CacheSettings:
         }
         if self.mongrel_kv_dir is not None:
             data["mongrel_kv_dir"] = self.mongrel_kv_dir
+        if self.mongrel_kv_profiles is not None:
+            data["mongrel_kv_profiles"] = self.mongrel_kv_profiles
         return data
 
     @classmethod
@@ -624,6 +629,7 @@ class CacheSettings:
                 data.get("hot_cache_write_through", False)
             ),
             mongrel_kv_dir=data.get("mongrel_kv_dir"),
+            mongrel_kv_profiles=data.get("mongrel_kv_profiles"),
             ane_compile_cache=bool(data.get("ane_compile_cache", False)),
             initial_cache_blocks=data.get("initial_cache_blocks", 256),
         )
@@ -1650,6 +1656,9 @@ class GlobalSettings:
         mongrel_kv_dir = getattr(args, "enable_mongrel_kv_dir", None)
         if mongrel_kv_dir is not None:
             self.cache.mongrel_kv_dir = mongrel_kv_dir
+        mongrel_kv_profiles = getattr(args, "mongrel_kv_profiles", None)
+        if mongrel_kv_profiles is not None:
+            self.cache.mongrel_kv_profiles = mongrel_kv_profiles
 
         # Auth settings
         if include_api_key and hasattr(args, "api_key") and args.api_key is not None:
@@ -2099,6 +2108,33 @@ class GlobalSettings:
                     if not mk_dir.is_dir():
                         errors.append(
                             f"mongrel_kv_dir is not a directory: {self.cache.mongrel_kv_dir}"
+                        )
+        if self.cache.mongrel_kv_profiles is not None:
+            if (
+                not isinstance(self.cache.mongrel_kv_profiles, str)
+                or not self.cache.mongrel_kv_profiles.strip()
+            ):
+                errors.append("mongrel_kv_profiles must be a non-empty file path")
+            elif self.cache.mongrel_kv_dir is None or not str(self.cache.mongrel_kv_dir).strip():
+                errors.append(
+                    "mongrel_kv_profiles requires mongrel_kv_dir (--enable-mongrel-kv-dir)"
+                )
+            else:
+                raw_prof = Path(self.cache.mongrel_kv_profiles).expanduser()
+                try:
+                    st_prof = os.lstat(raw_prof)
+                except OSError:
+                    errors.append(
+                        f"mongrel_kv_profiles does not exist: {self.cache.mongrel_kv_profiles}"
+                    )
+                else:
+                    if stat.S_ISLNK(st_prof.st_mode):
+                        errors.append(
+                            f"mongrel_kv_profiles must not be a symlink: {self.cache.mongrel_kv_profiles}"
+                        )
+                    elif not stat.S_ISREG(st_prof.st_mode):
+                        errors.append(
+                            f"mongrel_kv_profiles is not a regular file: {self.cache.mongrel_kv_profiles}"
                         )
 
         # Sampling validation

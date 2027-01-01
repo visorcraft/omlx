@@ -58,7 +58,7 @@ from datetime import UTC, datetime
 from enum import Enum
 from functools import partial
 from pathlib import Path
-from typing import Optional, Union
+from typing import Any, Optional, Union
 from urllib.parse import quote
 
 import anyio
@@ -276,15 +276,20 @@ from .adapter.muse_glimmer import (
     compile_muse_glimmer_grammar,
 )
 from .mongrelkv import (
+    MONGREL_KV_PAGE_HEADER,
+    MongrelKVProfile,
     describe_omlx_mongrelkv_capabilities,
     enforce_mongrel_kv_thinking_disabled,
     escape_untrusted_cache_salt,
     extract_anthropic_system_prompt,
     extract_effective_chat_system_prompt,
+    load_mongrel_kv_profiles,
     messages_contain_multimodal_media,
     normalize_mongrel_kv_request,
+    parse_mongrel_kv_page_header,
     prepare_mongrelkv_injection,
     reject_unsupported_mongrel_kv_fields,
+    resolve_effective_mongrel_kv_options,
     resolve_mongrel_kv_hmac_key,
     validate_chat_system_messages,
     warmup_mongrelkv_mlx,
@@ -383,6 +388,7 @@ class ServerState:
     # running, but routes, navigation, and Bonjour switch together on restart.
     distributed_inference_enabled: bool = False
     mongrel_kv_hmac_key: bytes | None = None
+    mongrel_kv_profiles: dict[str, MongrelKVProfile] = field(default_factory=dict)
 
 
 # Global server state instance
@@ -1677,13 +1683,27 @@ async def get_engine(
     requested_model_id = model_id
     runtime_settings = None
     sm = _server_state.settings_manager
+    if engine_type == EngineType.LLM:
+        mk_profile = _resolve_mongrel_kv_profile(requested_model_id)
+        if mk_profile is not None:
+            model_id = mk_profile.model
+        else:
+            unavail_mk = _get_unavailable_mongrel_kv_profile(requested_model_id)
+            if unavail_mk is not None:
+                raise HTTPException(
+                    status_code=404,
+                    detail=(
+                        f"MongrelKV profile alias '{requested_model_id}' targets "
+                        f"unavailable model '{unavail_mk.model}'"
+                    ),
+                )
     if (
         engine_type == EngineType.LLM
         and sm is not None
         and hasattr(sm, "get_exposed_profile_runtime_settings_for_request")
     ):
         runtime = sm.get_exposed_profile_runtime_settings_for_request(
-            requested_model_id
+            model_id
         )
         if runtime is not None:
             model_id, runtime_settings = runtime
@@ -2433,7 +2453,8 @@ def _profile_kwargs(
     draft = getattr(engine, "specprefill_draft_path", None)
     if sm is None or not (adapters or draft):
         return {}
-    runtime = sm.get_exposed_profile_runtime_settings_for_request(model_id)
+    effective_model_ref = _unwrap_mongrel_kv_profile_model(model_id) or model_id
+    runtime = sm.get_exposed_profile_runtime_settings_for_request(effective_model_ref)
     kwargs = {}
     if runtime and adapters:
         kwargs["adapter"] = runtime[1].lora_adapter or None
@@ -2467,6 +2488,114 @@ def _resolve_engine_mlx_model(engine: object) -> object | None:
     return getattr(scheduler, "model", None) if scheduler is not None else None
 
 
+def _is_disabled_effort_value(val: object) -> bool:
+    return val is None or (
+        isinstance(val, str) and val.strip().lower() in ("none", "off")
+    )
+
+
+def _lookup_non_colliding_mongrel_kv_profile(
+    model_id: str | None,
+) -> MongrelKVProfile | None:
+    """Return configured MongrelKV profile if `model_id` does not collide with any real model or alias."""
+    if not model_id or not _server_state.mongrel_kv_profiles:
+        return None
+    if model_id in (MARKITDOWN_MODEL_ID, macos_say.MODEL_ID):
+        return None
+    profile = _server_state.mongrel_kv_profiles.get(model_id)
+    if profile is None:
+        return None
+    pool = _server_state.engine_pool
+    sm = _server_state.settings_manager
+    tier_aliases = get_claude_tier_aliases()
+    if model_id in tier_aliases:
+        return None
+    if sm is not None:
+        if (
+            hasattr(sm, "get_exposed_profile_source_model_id")
+            and sm.get_exposed_profile_source_model_id(model_id) is not None
+        ):
+            return None
+        if hasattr(sm, "list_exposed_profile_models"):
+            if any(
+                p.get("model_id") == model_id
+                for p in (sm.list_exposed_profile_models() or ())
+            ):
+                return None
+        if (
+            hasattr(sm, "get_model_id_for_alias")
+            and sm.get_model_id_for_alias(model_id) is not None
+        ):
+            return None
+    if pool is not None:
+        native_resolved = _pool_resolve_model_id(pool, model_id, sm, tier_aliases)
+        if pool.get_entry(native_resolved) is not None:
+            return None
+    return profile
+
+
+def _resolve_mongrel_kv_profile_with_target(
+    model_id: str | None,
+) -> tuple[MongrelKVProfile, str] | None:
+    """Resolve an active, non-colliding MongrelKV profile alias and its available target model."""
+    profile = _lookup_non_colliding_mongrel_kv_profile(model_id)
+    if profile is None:
+        return None
+    pool = _server_state.engine_pool
+    sm = _server_state.settings_manager
+    tier_aliases = get_claude_tier_aliases()
+    if pool is not None:
+        target_model = _pool_resolve_model_id(pool, profile.model, sm, tier_aliases)
+        if pool.get_entry(target_model) is None:
+            return None
+        if sm is not None:
+            ms_target = sm.get_settings(target_model)
+            if ms_target is not None and getattr(ms_target, "is_hidden", False):
+                return None
+        return profile, target_model
+    return profile, profile.model
+
+
+def _get_unavailable_mongrel_kv_profile(
+    model_id: str | None,
+) -> MongrelKVProfile | None:
+    """Return a non-colliding configured MongrelKV profile whose target model is currently unavailable."""
+    profile = _lookup_non_colliding_mongrel_kv_profile(model_id)
+    if profile is None:
+        return None
+    if _resolve_mongrel_kv_profile_with_target(model_id) is not None:
+        return None
+    return profile
+
+
+def _resolve_mongrel_kv_profile(model_id: str | None) -> MongrelKVProfile | None:
+    """Resolve a virtual MongrelKV model alias without shadowing physical models or existing aliases."""
+    resolved = _resolve_mongrel_kv_profile_with_target(model_id)
+    return resolved[0] if resolved is not None else None
+
+
+def _unwrap_mongrel_kv_profile_model(model_id: str | None) -> str | None:
+    """Return underlying target model reference for an active MongrelKV alias, else `model_id`."""
+    mk_profile = _resolve_mongrel_kv_profile(model_id)
+    return mk_profile.model if mk_profile is not None else model_id
+
+
+def _extract_mongrel_kv_header_values(http_headers: Any) -> list[str] | None:
+    """Extract all `X-Mongrel-KV-Page` header values from Starlette/dict headers."""
+    if http_headers is None:
+        return None
+    getlist = getattr(http_headers, "getlist", None)
+    if callable(getlist):
+        vals = list(getlist(MONGREL_KV_PAGE_HEADER.lower()))
+        if vals:
+            return vals
+    for key in (MONGREL_KV_PAGE_HEADER, MONGREL_KV_PAGE_HEADER.lower()):
+        val = http_headers.get(key)
+        if val is not None:
+            return [val] if isinstance(val, str) else list(val)
+    return None
+
+
 def _prepare_mongrel_kv_kwargs(
     request: object,
     engine: object,
@@ -2480,14 +2609,45 @@ def _prepare_mongrel_kv_kwargs(
     chat_template_kwargs: dict[str, object] | None = None,
     thinking_type: str | None = None,
     is_completions: bool = False,
+    http_headers: Any = None,
+    profile: MongrelKVProfile | None = None,
+    profile_alias: str | None = None,
 ) -> dict[str, object]:
-    opts = normalize_mongrel_kv_request(
+    body_opts = normalize_mongrel_kv_request(
         getattr(request, "mongrel_kv", None),
         getattr(request, "mongrel_kv_page", None),
         getattr(request, "mongrel_kv_pos_offset", None),
     )
+    header_opts = parse_mongrel_kv_page_header(
+        _extract_mongrel_kv_header_values(http_headers)
+    )
+    opts = resolve_effective_mongrel_kv_options(
+        body_options=body_opts,
+        header_options=header_opts,
+        profile=profile,
+        profile_alias=profile_alias,
+    )
     if opts is None:
         return {}
+    if profile is not None:
+        pool = _server_state.engine_pool
+        expected_target = (
+            _pool_resolve_model_id(
+                pool,
+                profile.model,
+                _server_state.settings_manager,
+                get_claude_tier_aliases(),
+            )
+            if pool is not None
+            else profile.model
+        )
+        if resolved_model != expected_target:
+            alias_label = profile_alias or profile.alias
+            raise InvalidRequestError(
+                f"MongrelKV profile alias {alias_label!r} requires target model "
+                f"{expected_target!r}, refusing fallback to {resolved_model!r}",
+                field="model",
+            )
     if messages_contain_multimodal_media(raw_messages) or messages_contain_multimodal_media(
         messages
     ):
@@ -2503,6 +2663,7 @@ def _prepare_mongrel_kv_kwargs(
         chat_template_kwargs=chat_template_kwargs,
         thinking_type=thinking_type,
         engine_enable_thinking=getattr(engine, "_enable_thinking", None),
+        is_completions=is_completions,
     )
     model = _resolve_engine_mlx_model(engine)
     if model is None:
@@ -2543,12 +2704,13 @@ def get_model_settings_for_request(model_id: str | None):
     if not model_id or sm is None:
         return None
 
+    effective_ref = _unwrap_mongrel_kv_profile_model(model_id) or model_id
     resolved_model_id = resolve_model_id(model_id)
     if not hasattr(sm, "get_settings_for_request"):
-        return sm.get_settings(resolved_model_id or model_id)
+        return sm.get_settings(resolved_model_id or effective_ref)
 
     return sm.get_settings_for_request(
-        model_id,
+        effective_ref,
         resolved_model_id=resolved_model_id,
     )
 
@@ -2586,6 +2748,9 @@ def resolve_model_id(model_id: str | None) -> str | None:
     """
     if model_id is None:
         return None
+    mk_profile = _resolve_mongrel_kv_profile(model_id)
+    if mk_profile is not None:
+        model_id = mk_profile.model
     pool = _server_state.engine_pool
     if pool is None:
         return model_id
@@ -2904,6 +3069,7 @@ def init_server(
     api_key: str | None = None,
     global_settings: object | None = None,
     mongrel_kv_hmac_key: bytes | None = None,
+    mongrel_kv_profiles: dict[str, MongrelKVProfile] | None = None,
 ):
     """
     Initialize server with model directories for multi-model serving.
@@ -2944,7 +3110,16 @@ def init_server(
     _server_state.global_settings = global_settings
     _server_state.mongrel_kv_hmac_key = mongrel_kv_hmac_key
     _cache_cfg = getattr(global_settings, "cache", None) if global_settings is not None else None
-    if getattr(_cache_cfg, "mongrel_kv_dir", None) or mongrel_kv_hmac_key is not None:
+    _mk_dir = getattr(_cache_cfg, "mongrel_kv_dir", None)
+    if mongrel_kv_profiles:
+        if not (_mk_dir and str(_mk_dir).strip()):
+            raise ValueError(
+                "mongrel_kv_profiles requires mongrel_kv_dir (--enable-mongrel-kv-dir)"
+            )
+        _server_state.mongrel_kv_profiles = dict(mongrel_kv_profiles)
+    else:
+        _server_state.mongrel_kv_profiles = {}
+    if _mk_dir or mongrel_kv_hmac_key is not None:
         try:
             warmup_mongrelkv_mlx()
         except Exception as exc:
@@ -4245,9 +4420,10 @@ async def _create_markitdown_chat_completion(
     )
 
 
-async def _list_visible_models() -> list[ModelInfo]:
+async def _list_visible_models_with_physical_ids() -> tuple[list[ModelInfo], set[str]]:
     models = []
     favorite_ids: set[str] = set()
+    visible_physical_ids: set[str] = set()
 
     if _server_state.engine_pool is not None:
         status = _server_state.engine_pool.get_status()
@@ -4327,6 +4503,7 @@ async def _list_visible_models() -> list[ModelInfo]:
         # blocks below, and the latter runs with or without a settings manager,
         # so they are built here rather than inside the settings guard.
         physical_ids = set(model_types)
+        visible_physical_ids = physical_ids - excluded_model_ids
         existing_ids = {m.id for m in models}
         if settings_manager:
             for profile in settings_manager.list_exposed_profile_models():
@@ -4401,6 +4578,40 @@ async def _list_visible_models() -> list[ModelInfo]:
                 )
                 existing_ids.add(slot_id)
 
+        if _server_state.mongrel_kv_profiles:
+            for alias_id, mk_profile in _server_state.mongrel_kv_profiles.items():
+                if alias_id in existing_ids or alias_id in physical_ids:
+                    logger.warning(
+                        "Skipping MongrelKV profile alias %r: collides with an existing model ID or alias",
+                        alias_id,
+                    )
+                    continue
+                resolved_pair = _resolve_mongrel_kv_profile_with_target(alias_id)
+                if resolved_pair is None:
+                    logger.warning(
+                        "Skipping MongrelKV profile alias %r: collides or target model %r is not available",
+                        alias_id,
+                        mk_profile.model,
+                    )
+                    continue
+                _, target_model = resolved_pair
+                if target_model not in physical_ids or target_model in excluded_model_ids:
+                    logger.warning(
+                        "Skipping MongrelKV profile alias %r: target model %r is not available",
+                        alias_id,
+                        mk_profile.model,
+                    )
+                    continue
+                models.append(
+                    ModelInfo(
+                        id=alias_id,
+                        owned_by="omlx",
+                        model_type=model_types.get(target_model),
+                        max_model_len=get_max_context_window(target_model),
+                    )
+                )
+                existing_ids.add(alias_id)
+
     if _markitdown_is_visible() and not any(
         m.id == MARKITDOWN_MODEL_ID for m in models
     ):
@@ -4417,6 +4628,11 @@ async def _list_visible_models() -> list[ModelInfo]:
     if favorite_ids:
         models.sort(key=lambda m: m.id not in favorite_ids)
 
+    return models, visible_physical_ids
+
+
+async def _list_visible_models() -> list[ModelInfo]:
+    models, _ = await _list_visible_models_with_physical_ids()
     return models
 
 
@@ -4431,19 +4647,68 @@ async def get_mongrelkv_capabilities(
     allowed_dir = getattr(cache_cfg, "mongrel_kv_dir", None)
     enabled = bool(allowed_dir and str(allowed_dir).strip())
     pool = _server_state.engine_pool
+    if model is not None:
+        if pool is not None and callable(getattr(pool, "resolve_model_id", None)):
+            filter_resolved = resolve_model_id(model)
+        else:
+            mk_p = _resolve_mongrel_kv_profile(model)
+            filter_resolved = mk_p.model if mk_p is not None else model
+    else:
+        filter_resolved = None
+    is_profile_filter = (
+        model is not None and _resolve_mongrel_kv_profile_with_target(model) is not None
+    )
+    visible_ids: set[str] | None = None
+    visible_physical_ids: set[str] | None = None
+    if pool is not None and callable(getattr(pool, "get_status", None)):
+        visible_models, visible_physical_ids = (
+            await _list_visible_models_with_physical_ids()
+        )
+        visible_ids = {m.id for m in visible_models}
+    sm = _server_state.settings_manager
     entries: dict[str, Any] = {}
     if pool is not None:
-        loaded_engines = getattr(pool, "_engines", {}) or {}
-        for mid, entry in loaded_engines.items():
-            if model is not None and mid != model:
+        pool_entries = getattr(pool, "_entries", None)
+        if pool_entries is None:
+            pool_entries = getattr(pool, "_engines", {}) or {}
+        for mid, entry in pool_entries.items():
+            mid_str = str(mid)
+            if visible_physical_ids is not None:
+                if mid_str not in visible_physical_ids:
+                    continue
+            elif sm is not None:
+                ms = sm.get_settings(mid_str)
+                if ms is not None and getattr(ms, "is_hidden", False):
+                    continue
+            if model is not None and mid_str != model and mid_str != filter_resolved:
                 continue
             eng = getattr(entry, "engine", entry)
+            if eng is None:
+                continue
             mlx_model = _resolve_engine_mlx_model(eng)
-            entries[str(mid)] = describe_omlx_mongrelkv_capabilities(mlx_model).to_dict()
+            if mlx_model is None:
+                continue
+            entries[mid_str] = describe_omlx_mongrelkv_capabilities(mlx_model).to_dict()
+    active_profiles: dict[str, Any] = {}
+    for alias, p in _server_state.mongrel_kv_profiles.items():
+        resolved_pair = _resolve_mongrel_kv_profile_with_target(alias)
+        if resolved_pair is None:
+            continue
+        if visible_ids is not None and alias not in visible_ids:
+            continue
+        _, target_model = resolved_pair
+        if model is not None:
+            if is_profile_filter:
+                if alias != model:
+                    continue
+            elif alias != model and target_model != filter_resolved:
+                continue
+        active_profiles[alias] = p.to_summary_dict()
     return JSONResponse(
         content={
             "enabled": enabled,
             "hmac_required": _server_state.mongrel_kv_hmac_key is not None,
+            "profiles": active_profiles,
             "models": entries,
         }
     )
@@ -5308,30 +5573,17 @@ async def create_completion(
             prompt_token_ids_by_prompt.append(prompt_token_ids)
             validate_context_window(len(prompt_token_ids), request.model)
 
-        # Pre-flight prefill memory guard — see create_chat_completion for
-        # the reason this must precede any StreamingResponse return.
-        # Thread the client-provided X-Request-ID when present so the 400
-        # log line and the FastAPI handler trace correlate with whatever
-        # the client is using on its side.
-        upstream_request_id = http_request.headers.get("x-request-id")
-        await _raise_if_llm_lease_abort_requested(lease)
-        for prompt in prompts:
-            await engine.preflight_completion(prompt, request_id=upstream_request_id)
-        await _raise_if_llm_lease_abort_requested(lease)
-        inference_request_id = str(uuid.uuid4())
-        _reject_diffusion_structured_outputs(engine, guided_grammar=request.grammar)
-        compiled_grammar = _compile_grammar_for_request(
-            engine,
-            structured_outputs=_normalize_structured_outputs(None, request.grammar),
-        )
-
         _validate_sampling_params(request)
 
         mongrel_kv_kwargs: dict[str, object] = {}
+        mk_profile = _resolve_mongrel_kv_profile(request.model)
+        has_mk_header = _extract_mongrel_kv_header_values(http_request.headers) is not None
         if (
             getattr(request, "mongrel_kv", None) is not None
             or getattr(request, "mongrel_kv_page", None) is not None
             or getattr(request, "mongrel_kv_pos_offset", None) is not None
+            or has_mk_header
+            or mk_profile is not None
         ):
             if len(prompts) != 1:
                 raise InvalidRequestError(
@@ -5345,7 +5597,32 @@ async def create_completion(
                 resolved_model=resolved_model,
                 num_prompt_tokens=len(prompt_token_ids_by_prompt[0]),
                 is_completions=True,
+                http_headers=http_request.headers,
+                profile=mk_profile,
+                profile_alias=(request.model if mk_profile is not None else None),
             )
+            if mongrel_kv_kwargs:
+                mk_prep = mongrel_kv_kwargs["mongrel_kv"]
+                validate_context_window(
+                    len(prompt_token_ids_by_prompt[0]) + int(mk_prep.total_page_tokens),
+                    request.model,
+                )
+
+        # Pre-flight prefill memory guard — see create_chat_completion for
+        # the reason this must precede any StreamingResponse return.
+        upstream_request_id = http_request.headers.get("x-request-id")
+        await _raise_if_llm_lease_abort_requested(lease)
+        for prompt in prompts:
+            await engine.preflight_completion(
+                prompt, request_id=upstream_request_id, **mongrel_kv_kwargs
+            )
+        await _raise_if_llm_lease_abort_requested(lease)
+        inference_request_id = str(uuid.uuid4())
+        _reject_diffusion_structured_outputs(engine, guided_grammar=request.grammar)
+        compiled_grammar = _compile_grammar_for_request(
+            engine,
+            structured_outputs=_normalize_structured_outputs(None, request.grammar),
+        )
 
         if request.stream:
             response_id = f"cmpl-{uuid.uuid4().hex[:8]}"
@@ -5425,7 +5702,11 @@ async def create_completion(
             )
 
             gen_kwargs = {}
-            thinking_budget = _resolve_thinking_budget(request, request.model)
+            thinking_budget = (
+                None
+                if mongrel_kv_kwargs
+                else _resolve_thinking_budget(request, request.model)
+            )
             if thinking_budget is not None:
                 gen_kwargs["thinking_budget"] = thinking_budget
             # A list prompt runs one engine request per prompt, so no single id.
@@ -5818,7 +6099,30 @@ async def create_chat_completion(
             max_tool_result_tokens = ms.max_tool_result_tokens
             reasoning_parser = ms.reasoning_parser
             settings_guided_grammar = _settings_guided_grammar(ms)
+        mk_profile = _resolve_mongrel_kv_profile(request.model)
         merged_ct_kwargs, thinking_budget = _merge_chat_template_kwargs(request, ms)
+        if mk_profile is not None and mk_profile.disable_thinking:
+            req_ct = (
+                request.chat_template_kwargs
+                if isinstance(request.chat_template_kwargs, dict)
+                else {}
+            )
+            if (
+                req_ct.get("enable_thinking") in (None, False)
+                and getattr(request, "enable_thinking", None) in (None, False)
+                and _is_disabled_effort_value(getattr(request, "reasoning_effort", None))
+            ):
+                merged_ct_kwargs["enable_thinking"] = False
+                for _k in ("reasoning_effort", "effort", "effort_name", "thinking_mode"):
+                    if _k not in req_ct:
+                        merged_ct_kwargs.pop(_k, None)
+                if (
+                    "preserve_thinking" not in req_ct
+                    and getattr(request, "preserve_thinking", None) in (None, False)
+                ):
+                    merged_ct_kwargs.pop("preserve_thinking", None)
+            if getattr(request, "thinking_budget", None) is None:
+                thinking_budget = None
 
         chat_messages = _extract_chat_messages(
             request, engine, resolved_model, max_tool_result_tokens
@@ -6057,22 +6361,30 @@ async def create_chat_completion(
         # an incomplete chunked read. Running the check here lets
         # prefill_memory_exceeded_handler return a clean HTTP 400.
         await _raise_if_llm_lease_abort_requested(lease)
+        mk_chat_kwargs = await asyncio.to_thread(
+            _prepare_mongrel_kv_kwargs,
+            request,
+            engine,
+            resolved_model=resolved_model,
+            messages=messages,
+            raw_messages=request.messages,
+            num_prompt_tokens=num_prompt_tokens,
+            chat_template_kwargs=merged_ct_kwargs,
+            http_headers=http_request.headers,
+            profile=mk_profile,
+            profile_alias=(request.model if mk_profile is not None else None),
+        )
+        if mk_chat_kwargs:
+            chat_kwargs.pop("thinking_budget", None)
+            mk_prep = mk_chat_kwargs["mongrel_kv"]
+            validate_context_window(
+                num_prompt_tokens + int(mk_prep.total_page_tokens), request.model
+            )
+            chat_kwargs.update(mk_chat_kwargs)
         await engine.preflight_chat(
             messages,
             request_id=http_request.headers.get("x-request-id"),
             **chat_kwargs,
-        )
-        chat_kwargs.update(
-            await asyncio.to_thread(
-                _prepare_mongrel_kv_kwargs,
-                request,
-                engine,
-                resolved_model=resolved_model,
-                messages=messages,
-                raw_messages=request.messages,
-                num_prompt_tokens=num_prompt_tokens,
-                chat_template_kwargs=merged_ct_kwargs,
-            )
         )
 
         await _raise_if_llm_lease_abort_requested(lease)
@@ -7055,7 +7367,10 @@ async def stream_completion(
         req_xtc_threshold=getattr(request, "xtc_threshold", None),
     )
     gen_kwargs = {}
-    thinking_budget = _resolve_thinking_budget(request, request.model)
+    has_mongrel_kv = bool(cache_kwargs and cache_kwargs.get("mongrel_kv") is not None)
+    thinking_budget = (
+        None if has_mongrel_kv else _resolve_thinking_budget(request, request.model)
+    )
     if thinking_budget is not None:
         gen_kwargs["thinking_budget"] = thinking_budget
     if inference_request_id is not None:
@@ -8889,6 +9204,31 @@ async def _prepare_anthropic_prompt(
     ):
         merged_ct_kwargs["enable_thinking"] = True
 
+    mk_profile = _resolve_mongrel_kv_profile(request.model)
+    if mk_profile is not None and mk_profile.disable_thinking:
+        req_ct = (
+            request.chat_template_kwargs
+            if isinstance(getattr(request, "chat_template_kwargs", None), dict)
+            else {}
+        )
+        req_th_type = getattr(getattr(request, "thinking", None), "type", None)
+        req_oc_eff = getattr(getattr(request, "output_config", None), "effort", None)
+        if (
+            req_th_type in (None, "disabled")
+            and _is_disabled_effort_value(req_oc_eff)
+            and req_ct.get("enable_thinking") in (None, False)
+        ):
+            merged_ct_kwargs["enable_thinking"] = False
+            for _k in ("reasoning_effort", "effort", "effort_name", "thinking_mode"):
+                if _k not in req_ct:
+                    merged_ct_kwargs.pop(_k, None)
+            if (
+                "preserve_thinking" not in req_ct
+                and getattr(request, "preserve_thinking", None) in (None, False)
+            ):
+                merged_ct_kwargs.pop("preserve_thinking", None)
+            thinking_budget = None
+
     _apply_preserve_thinking_default(resolved_model, merged_ct_kwargs)
 
     # Merge MCP tools with user-provided Anthropic tools unless
@@ -9016,6 +9356,7 @@ async def create_anthropic_message(
         # Use the exact model selected by the pool, including fallback.
         resolved_model = _serving_model_id(lease, request.model)
 
+        mk_profile = _resolve_mongrel_kv_profile(request.model)
         prompt = await _prepare_anthropic_prompt(request, engine, resolved_model)
         messages = prompt.messages
         internal_tools = prompt.tools
@@ -9113,24 +9454,32 @@ async def create_anthropic_message(
         # Pre-flight prefill memory guard — must precede any StreamingResponse
         # return so PrefillMemoryExceededError can be mapped to HTTP 400.
         await _raise_if_llm_lease_abort_requested(lease)
+        mk_anth_kwargs = await asyncio.to_thread(
+            _prepare_mongrel_kv_kwargs,
+            request,
+            engine,
+            resolved_model=resolved_model,
+            messages=messages,
+            raw_messages=request.messages,
+            anthropic_system=request.system,
+            num_prompt_tokens=num_prompt_tokens,
+            chat_template_kwargs=merged_ct_kwargs,
+            thinking_type=getattr(getattr(request, "thinking", None), "type", None),
+            http_headers=http_request.headers,
+            profile=mk_profile,
+            profile_alias=(request.model if mk_profile is not None else None),
+        )
+        if mk_anth_kwargs:
+            chat_kwargs.pop("thinking_budget", None)
+            mk_prep = mk_anth_kwargs["mongrel_kv"]
+            validate_context_window(
+                num_prompt_tokens + int(mk_prep.total_page_tokens), request.model
+            )
+            chat_kwargs.update(mk_anth_kwargs)
         await engine.preflight_chat(
             messages,
             request_id=http_request.headers.get("x-request-id"),
             **chat_kwargs,
-        )
-        chat_kwargs.update(
-            await asyncio.to_thread(
-                _prepare_mongrel_kv_kwargs,
-                request,
-                engine,
-                resolved_model=resolved_model,
-                messages=messages,
-                raw_messages=request.messages,
-                anthropic_system=request.system,
-                num_prompt_tokens=num_prompt_tokens,
-                chat_template_kwargs=merged_ct_kwargs,
-                thinking_type=getattr(getattr(request, "thinking", None), "type", None),
-            )
         )
         await _raise_if_llm_lease_abort_requested(lease)
         inference_request_id = str(uuid.uuid4())
@@ -9645,6 +9994,16 @@ async def create_response(
     """Create a response (OpenAI Responses API)."""
     _reject_lone_surrogates(request)
     reject_unsupported_mongrel_kv_fields(request, endpoint="/v1/responses")
+    if (
+        _extract_mongrel_kv_header_values(http_request.headers) is not None
+        or _resolve_mongrel_kv_profile(getattr(request, "model", None)) is not None
+        or _get_unavailable_mongrel_kv_profile(getattr(request, "model", None)) is not None
+    ):
+        raise InvalidRequestError(
+            "MongrelKV injection is not supported on /v1/responses; "
+            "use /v1/chat/completions, /v1/completions, or /v1/messages",
+            field="mongrel_kv",
+        )
     if request.prompt_cache_key is not None:
         request.prompt_cache_key = escape_untrusted_cache_salt(request.prompt_cache_key)
     if _server_state.oq_manager and _server_state.oq_manager.is_quantizing:
@@ -11138,6 +11497,12 @@ model and sampling defaults are managed via the admin page.
         default=None,
         help="Optional path to an owner-only (0600) regular file holding the HMAC-SHA256 verification key",
     )
+    parser.add_argument(
+        "--mongrel-kv-profiles",
+        type=str,
+        default=None,
+        help="Optional JSON file mapping virtual model aliases to underlying models and default MongrelKV pages",
+    )
 
     args = parser.parse_args()
 
@@ -11162,6 +11527,8 @@ model and sampling defaults are managed via the admin page.
         settings.auth.api_key = args.api_key
     if args.enable_mongrel_kv_dir is not None:
         settings.cache.mongrel_kv_dir = args.enable_mongrel_kv_dir
+    if args.mongrel_kv_profiles is not None:
+        settings.cache.mongrel_kv_profiles = args.mongrel_kv_profiles
     errors = settings.validate()
     if errors:
         for error in errors:
@@ -11184,6 +11551,14 @@ model and sampling defaults are managed via the admin page.
             key_str=args.mongrel_kv_hmac_key,
             key_file=args.mongrel_kv_hmac_key_file,
         )
+        mongrel_kv_profiles = None
+        mk_profiles_path = getattr(settings.cache, "mongrel_kv_profiles", None)
+        if mk_profiles_path:
+            mongrel_kv_profiles = load_mongrel_kv_profiles(
+                mk_profiles_path,
+                allowed_dir=getattr(settings.cache, "mongrel_kv_dir", None),
+                hmac_key=mongrel_kv_hmac_key_bytes,
+            )
     except ValueError as exc:
         print(f"Configuration error: {exc}")
         raise SystemExit(1) from exc
@@ -11194,6 +11569,7 @@ model and sampling defaults are managed via the admin page.
         api_key=settings.auth.api_key,
         global_settings=settings,
         mongrel_kv_hmac_key=mongrel_kv_hmac_key_bytes,
+        mongrel_kv_profiles=mongrel_kv_profiles,
     )
 
     # Start server

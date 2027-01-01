@@ -5926,6 +5926,9 @@ class VLMBatchedEngine(BaseEngine):
                 estimate_native_video_tokens(uri, video_processor) for uri in videos
             )
         num_tokens += video_tokens
+        mongrel_kv = kwargs.get("mongrel_kv")
+        if mongrel_kv is not None:
+            num_tokens += int(getattr(mongrel_kv, "total_page_tokens", 0))
         scheduler = getattr(getattr(self._engine, "engine", None), "scheduler", None)
         if scheduler is None:
             _warn_scheduler_unreachable_once(self, "preflight_chat")
@@ -5935,6 +5938,8 @@ class VLMBatchedEngine(BaseEngine):
             num_prompt_tokens=num_tokens,
             request_id=request_id,
         )
+        if mongrel_kv is not None and hasattr(scheduler, "preflight_mongrelkv_or_raise"):
+            scheduler.preflight_mongrelkv_or_raise(mongrel_kv, request_id=request_id)
 
     async def preflight_completion(
         self,
@@ -5961,6 +5966,9 @@ class VLMBatchedEngine(BaseEngine):
                 type(e).__name__,
             )
             return
+        mongrel_kv = kwargs.get("mongrel_kv")
+        if mongrel_kv is not None:
+            num_tokens += int(getattr(mongrel_kv, "total_page_tokens", 0))
         scheduler = getattr(getattr(self._engine, "engine", None), "scheduler", None)
         if scheduler is None:
             _warn_scheduler_unreachable_once(self, "preflight_completion")
@@ -5970,6 +5978,8 @@ class VLMBatchedEngine(BaseEngine):
             num_prompt_tokens=num_tokens,
             request_id=request_id,
         )
+        if mongrel_kv is not None and hasattr(scheduler, "preflight_mongrelkv_or_raise"):
+            scheduler.preflight_mongrelkv_or_raise(mongrel_kv, request_id=request_id)
 
     async def stream_chat(
         self,

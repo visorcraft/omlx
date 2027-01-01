@@ -377,6 +377,7 @@ class ChatCompletionRequest(BaseModel):
     chat_template_kwargs: Optional[Dict[str, Any]] = None
     # Top-level alias used by OpenAI-compatible clients.
     enable_thinking: Optional[bool] = None
+    preserve_thinking: Optional[bool] = None
     # OpenAI-compatible reasoning depth; forwarded to the chat template.
     # Numbers stay numbers: models like Inkling take a numeric effort
     # (0.1-0.99) while Qwen3.8 uses strings ("low".."xhigh") — each chat

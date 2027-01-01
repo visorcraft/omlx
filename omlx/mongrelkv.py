@@ -20,7 +20,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +33,7 @@ from mlx_lm.models.cache import (
     RotatingKVCache,
     make_prompt_cache,
 )
+from pydantic import ValidationError as PydanticValidationError
 
 try:
     from mlx_vlm.models import cache as _vlm_cache
@@ -94,7 +95,12 @@ def _is_arrays_cache(entry: Any) -> bool:
 def _is_cache_list(entry: Any) -> bool:
     return isinstance(entry, _CACHE_LIST_TYPES)
 
-from .api.shared_models import MongrelKVRequestOptions
+
+from .api.shared_models import (
+    MAX_PAGES_PER_REQUEST,
+    MongrelKVPageSpec,
+    MongrelKVRequestOptions,
+)
 from .exceptions import InvalidRequestError
 
 try:
@@ -127,6 +133,7 @@ try:
         MongrelKVCompatibilityError,
         MongrelKVError,
         MongrelKVPage,
+        MongrelKVSecurityError,
         MongrelKVValidationError,
         Qwen4GdnState,
         Qwen4Header,
@@ -146,7 +153,10 @@ try:
         load_mongrelkv_page,
         parse_mongrelkv_page,
         parse_mongrelkv_page_metadata,
+        parse_strict_json_object,
         rebase_partial_rope_keys,
+        resolve_max_decoded_bytes,
+        resolve_mongrelkv_page_path,
         validate_hybrid_kv_bytes,
         validate_mkkv_tensor_bytes,
         validate_recurrent_state_bytes,
@@ -187,6 +197,7 @@ except ImportError:
     MongrelKVCompatibilityError = ValueError
     MongrelKVError = ValueError
     MongrelKVPage = None
+    MongrelKVSecurityError = ValueError
     MongrelKVValidationError = ValueError
     Qwen4GdnState = None
     Qwen4Header = None
@@ -206,7 +217,10 @@ except ImportError:
     load_mongrelkv_page = None
     parse_mongrelkv_page = None
     parse_mongrelkv_page_metadata = None
+    parse_strict_json_object = None
     rebase_partial_rope_keys = None
+    resolve_max_decoded_bytes = None
+    resolve_mongrelkv_page_path = None
     validate_hybrid_kv_bytes = None
     validate_mkkv_tensor_bytes = None
     validate_recurrent_state_bytes = None
@@ -219,6 +233,8 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_DIGEST_CACHE_MAX_ENTRIES = 64
 DEFAULT_DIGEST_CACHE_MAX_BYTES = 16 * 1024 * 1024
+DEFAULT_PATH_META_CACHE_MAX_ENTRIES = 1024
+DEFAULT_PATH_META_CACHE_MAX_BYTES = 16 * 1024 * 1024
 DEFAULT_IMMUTABLE_CACHE_MAX_ENTRIES = 16
 DEFAULT_IMMUTABLE_CACHE_MAX_BYTES = 64 * 1024 * 1024
 DEFAULT_HYDRATED_CACHE_MAX_ENTRIES = 16
@@ -227,8 +243,14 @@ DEFAULT_HYDRATED_CACHE_MAX_BYTES = 2 * 1024 * 1024 * 1024
 MONGRELKV_SALT_PREFIX = "mongrelkv:"
 STANDARD_SALT_PREFIX = "standard:"
 MAX_HMAC_KEY_BYTES = 4096
+MAX_PROFILES_FILE_BYTES = 1 * 1024 * 1024
+MONGREL_KV_PAGE_HEADER = "X-Mongrel-KV-Page"
 GENERIC_GLOBAL_SCOPE = "generic_global"
+GENERIC_MLA_SCOPE = "generic_mla"
 MAX_GENERIC_GLOBAL_LAYERS = 64
+MAX_INLINE_PREPARED_RAW_BYTES = 64 * 1024 * 1024
+_MLA_B512_ROT_DIM = 512
+_MLA_B512_HEAD_DIM = 576
 _DISABLED_EFFORTS = frozenset({"none", "off"})
 _DISABLED_THINKING_MODES = frozenset({"disabled", "off", "none"})
 _BUDGET_KEYS = (
@@ -310,6 +332,318 @@ def resolve_mongrel_kv_hmac_key(
 
 
 @dataclass(frozen=True)
+class MongrelKVProfile:
+    """Server-side virtual model alias bound to an underlying model and default MongrelKV spec."""
+
+    alias: str
+    model: str
+    mongrel_kv: MongrelKVRequestOptions
+    disable_thinking: bool = True
+
+    def to_summary_dict(self) -> dict[str, Any]:
+        specs = self.mongrel_kv.resolved_page_specs()
+        return {
+            "alias": self.alias,
+            "model": self.model,
+            "page_count": len(specs),
+            "disable_thinking": self.disable_thinking,
+        }
+
+
+_PROFILE_ALLOWED_KEYS = frozenset(
+    {
+        "model",
+        "page",
+        "pages",
+        "pos_offset",
+        "disable_thinking",
+        "expected_crc32",
+        "expected_sha256",
+        "expected_system_prompt_sha256",
+        "expected_base_fingerprint",
+        "expected_tokenizer_fingerprint",
+        "expected_adapter_fingerprint",
+        "strict_bolt_geometry",
+        "tenant_id",
+    }
+)
+
+
+def _read_bounded_regular_config(path: str | Path, max_bytes: int, label: str) -> bytes:
+    """Read a non-symlinked regular config file up to `max_bytes` (fail closed)."""
+    p = Path(path).expanduser()
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(str(p), flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"Refusing symlinked {label}: {p}") from exc
+        if exc.errno in (errno.ENXIO, errno.EISDIR):
+            raise ValueError(f"{label} is not a regular file: {p}") from exc
+        raise ValueError(f"Cannot open {label} {p}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{label} is not a regular file: {p}")
+        if st.st_size > max_bytes:
+            raise ValueError(
+                f"{label} size {st.st_size} exceeds {max_bytes}-byte limit"
+            )
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            data = f.read(max_bytes + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(data) > max_bytes:
+        raise ValueError(f"{label} exceeded {max_bytes}-byte limit during read")
+    return data
+
+
+def _validate_relative_page_token(raw: str, *, field_name: str) -> str:
+    """Reject empty, control-char, absolute, or path-traversing page filenames early."""
+    if not isinstance(raw, str):
+        raise InvalidRequestError(f"{field_name} entry must be a string", field=field_name)
+    cleaned = raw.strip()
+    if not cleaned:
+        raise InvalidRequestError(f"{field_name} contains an empty page name", field=field_name)
+    if "\x00" in cleaned or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        raise InvalidRequestError(
+            f"{field_name} contains invalid control characters", field=field_name
+        )
+    if cleaned.startswith("/") or cleaned.startswith("\\") or "\\" in cleaned:
+        raise InvalidRequestError(
+            f"{field_name} must be a relative path confined to mongrel_kv_dir: {cleaned!r}",
+            field=field_name,
+        )
+    parts = cleaned.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise InvalidRequestError(
+            f"{field_name} path traversal or empty segment rejected: {cleaned!r}",
+            field=field_name,
+        )
+    return cleaned
+
+
+def load_mongrel_kv_profiles(
+    path: str | Path,
+    *,
+    allowed_dir: str | Path | None = None,
+    hmac_key: bytes | str | None = None,
+) -> dict[str, MongrelKVProfile]:
+    """Load and fail-closed validate `--mongrel-kv-profiles <JSON_PATH>` alias bindings."""
+    if not HAS_MONGRELKV:
+        raise ValueError(
+            "MongrelKV profiles require the 'mongrelkv' package to be installed"
+        )
+    if allowed_dir is None or not str(allowed_dir).strip():
+        raise ValueError(
+            "--mongrel-kv-profiles requires --enable-mongrel-kv-dir to be configured"
+        )
+    allowed_root = Path(allowed_dir).expanduser()
+    if not allowed_root.is_dir():
+        raise ValueError(
+            f"mongrel_kv_dir does not exist or is not a directory: {allowed_dir}"
+        )
+
+    raw_bytes = _read_bounded_regular_config(
+        path, MAX_PROFILES_FILE_BYTES, "MongrelKV profiles file"
+    )
+    try:
+        parsed = parse_strict_json_object(raw_bytes, "MongrelKV profiles JSON")
+    except Exception as exc:
+        raise ValueError(f"Invalid MongrelKV profiles JSON ({path}): {exc}") from exc
+    if not parsed:
+        raise ValueError(f"MongrelKV profiles file {path} must define at least one alias")
+
+    profiles: dict[str, MongrelKVProfile] = {}
+    for raw_alias, raw_cfg in parsed.items():
+        if not isinstance(raw_alias, str) or not raw_alias.strip() or raw_alias != raw_alias.strip():
+            raise ValueError(
+                f"Invalid MongrelKV profile alias name {raw_alias!r}: must be a non-empty trimmed string"
+            )
+        if not isinstance(raw_cfg, Mapping):
+            raise ValueError(
+                f"MongrelKV profile {raw_alias!r} must be a JSON object"
+            )
+        unknown = sorted(set(raw_cfg.keys()) - _PROFILE_ALLOWED_KEYS)
+        if unknown:
+            raise ValueError(
+                f"MongrelKV profile {raw_alias!r} has unknown field(s): {unknown}"
+            )
+        target_model = raw_cfg.get("model")
+        if not isinstance(target_model, str) or not target_model.strip():
+            raise ValueError(
+                f"MongrelKV profile {raw_alias!r} requires a non-empty string 'model'"
+            )
+        disable_thinking = raw_cfg.get("disable_thinking", True)
+        if not isinstance(disable_thinking, bool):
+            raise ValueError(
+                f"MongrelKV profile {raw_alias!r} field 'disable_thinking' must be a boolean"
+            )
+        mk_payload = {
+            k: v
+            for k, v in raw_cfg.items()
+            if k not in ("model", "disable_thinking")
+        }
+        try:
+            mk_opts = MongrelKVRequestOptions.model_validate(mk_payload)
+        except PydanticValidationError as exc:
+            raise ValueError(
+                f"Invalid MongrelKV page spec in profile {raw_alias!r}: {exc}"
+            ) from exc
+
+        loaded_pages: list[Any] = []
+        specs = mk_opts.resolved_page_specs()
+        for spec in specs:
+            try:
+                _validate_relative_page_token(spec.page, field_name="mongrel_kv_profiles")
+                resolve_mongrelkv_page_path(spec.page, allowed_root)
+                loaded = load_mongrelkv_page(
+                    spec.page,
+                    allowed_dir=allowed_root,
+                    expected_crc32=spec.expected_crc32,
+                    expected_sha256=spec.expected_sha256,
+                    expected_system_prompt_sha256=spec.expected_system_prompt_sha256,
+                    expected_base_fingerprint=spec.expected_base_fingerprint,
+                    expected_tokenizer_fingerprint=spec.expected_tokenizer_fingerprint,
+                    expected_adapter_fingerprint=spec.expected_adapter_fingerprint,
+                    hmac_key=hmac_key,
+                    strict_bolt_geometry=bool(spec.strict_bolt_geometry),
+                    decode_tensors=False,
+                    decode_recurrent_states=False,
+                    validate_numeric=False,
+                )
+            except (InvalidRequestError, MongrelKVError) as exc:
+                raise ValueError(
+                    f"MongrelKV profile {raw_alias!r} references invalid or missing page "
+                    f"{spec.page!r}: {exc}"
+                ) from exc
+            loaded_pages.append(loaded)
+
+        if len(loaded_pages) > 1:
+            try:
+                _validate_composed_pages_compatibility(loaded_pages)
+                prev_end: int | None = None
+                for idx, (spec, ld) in enumerate(zip(specs, loaded_pages)):
+                    n_tok = (
+                        int(ld.page.n_tokens)
+                        if hasattr(ld.page, "n_tokens")
+                        else int(ld.page.envelope.n_pos)
+                    )
+                    if idx == 0:
+                        off = 0 if spec.pos_offset is None else int(spec.pos_offset)
+                    else:
+                        assert prev_end is not None
+                        off = prev_end if spec.pos_offset is None else int(spec.pos_offset)
+                        if off < prev_end:
+                            raise MongrelKVCompatibilityError(
+                                f"Overlapping or non-monotonic pos_offset for pages[{idx}] "
+                                f"({spec.page!r}): got {off}, minimum allowed is {prev_end}"
+                            )
+                        if off > prev_end:
+                            raise MongrelKVCompatibilityError(
+                                f"Non-contiguous gapped pos_offset for pages[{idx}] "
+                                f"({spec.page!r}): got {off}, expected exact contiguous offset {prev_end} "
+                                "(or omit pos_offset to auto-chain sequentially)"
+                            )
+                    prev_end = off + n_tok
+            except MongrelKVError as exc:
+                raise ValueError(
+                    f"MongrelKV profile {raw_alias!r} has invalid multi-page composition: {exc}"
+                ) from exc
+
+        profiles[raw_alias] = MongrelKVProfile(
+            alias=raw_alias,
+            model=target_model.strip(),
+            mongrel_kv=mk_opts,
+            disable_thinking=disable_thinking,
+        )
+    return profiles
+
+
+def parse_mongrel_kv_page_header(
+    header_values: str | Sequence[str] | None,
+) -> MongrelKVRequestOptions | None:
+    """Parse opt-in `X-Mongrel-KV-Page` HTTP header (single or comma-separated filenames)."""
+    if header_values is None:
+        return None
+    if isinstance(header_values, str):
+        raw_items = [header_values]
+    else:
+        raw_items = list(header_values)
+        if not raw_items:
+            return None
+
+    pages: list[str] = []
+    for raw_val in raw_items:
+        if not isinstance(raw_val, str) or not raw_val.strip():
+            raise InvalidRequestError(
+                f"{MONGREL_KV_PAGE_HEADER} header must not be empty",
+                field=MONGREL_KV_PAGE_HEADER,
+            )
+        for seg in raw_val.split(","):
+            pages.append(
+                _validate_relative_page_token(seg, field_name=MONGREL_KV_PAGE_HEADER)
+            )
+    if not pages:
+        raise InvalidRequestError(
+            f"{MONGREL_KV_PAGE_HEADER} header must contain at least one page",
+            field=MONGREL_KV_PAGE_HEADER,
+        )
+    if len(pages) > MAX_PAGES_PER_REQUEST:
+        raise InvalidRequestError(
+            f"{MONGREL_KV_PAGE_HEADER} specifies {len(pages)} pages, exceeding "
+            f"MAX_PAGES_PER_REQUEST ({MAX_PAGES_PER_REQUEST})",
+            field=MONGREL_KV_PAGE_HEADER,
+        )
+    if len(pages) == 1:
+        return MongrelKVRequestOptions(page=pages[0], pos_offset=0)
+    return MongrelKVRequestOptions(
+        pages=[MongrelKVPageSpec(page=p) for p in pages]
+    )
+
+
+def resolve_effective_mongrel_kv_options(
+    *,
+    body_options: MongrelKVRequestOptions | None,
+    header_options: MongrelKVRequestOptions | None,
+    profile: MongrelKVProfile | None,
+    profile_alias: str | None = None,
+) -> MongrelKVRequestOptions | None:
+    """Resolve effective MongrelKV options from body, header, or profile; fail closed on conflicts."""
+    if body_options is not None and header_options is not None:
+        raise InvalidRequestError(
+            f"{MONGREL_KV_PAGE_HEADER} header conflicts with explicit mongrel_kv request body fields",
+            field="mongrel_kv",
+        )
+    if profile is not None and body_options is not None:
+        alias_label = profile_alias or profile.alias
+        raise InvalidRequestError(
+            f"Explicit mongrel_kv request fields conflict with MongrelKV profile alias {alias_label!r}",
+            field="mongrel_kv",
+        )
+    if profile is not None and header_options is not None:
+        alias_label = profile_alias or profile.alias
+        raise InvalidRequestError(
+            f"{MONGREL_KV_PAGE_HEADER} header conflicts with MongrelKV profile alias {alias_label!r}",
+            field="mongrel_kv",
+        )
+    if body_options is not None:
+        return body_options
+    if header_options is not None:
+        return header_options
+    if profile is not None:
+        return profile.mongrel_kv
+    return None
+
+
+@dataclass(frozen=True)
 class MongrelKVCapabilities:
     """Dynamic MongrelKV + Hybrid capability summary for a loaded MLX model."""
 
@@ -326,6 +660,7 @@ class MongrelKVCapabilities:
     swa_layers: tuple[int, ...] = ()
     gdn_layers: tuple[int, ...] = ()
     mamba2_layers: tuple[int, ...] = ()
+    mla_layers: tuple[int, ...] = ()
     ple_layer_index: int | None = None
     supported_mkkv_scopes: tuple[str, ...] = ()
 
@@ -344,6 +679,7 @@ class MongrelKVCapabilities:
             "swa_layers": list(self.swa_layers),
             "gdn_layers": list(self.gdn_layers),
             "mamba2_layers": list(self.mamba2_layers),
+            "mla_layers": list(self.mla_layers),
             "ple_layer_index": self.ple_layer_index,
             "supported_mkkv_scopes": list(self.supported_mkkv_scopes),
         }
@@ -351,7 +687,7 @@ class MongrelKVCapabilities:
 
 @dataclass(frozen=True)
 class MongrelKVHydrationSummary:
-    """Summary returned after hydrating a MongrelKV page into MLX caches."""
+    """Summary returned after hydrating a MongrelKV page (or composition) into MLX caches."""
 
     format: str
     n_tokens: int
@@ -366,8 +702,33 @@ class MongrelKVHydrationSummary:
 
 
 @dataclass(frozen=True)
+class PreparedMongrelKVPage:
+    """One verified, immutable page entry inside a PreparedMongrelKVInjection."""
+
+    loaded: Any
+    pos_offset: int
+    page_ref: str
+    raw_blob: bytes | None = None
+    raw_blob_loader: Callable[[], bytes] | None = None
+    policy_digest: str = ""
+
+    @property
+    def page(self) -> Any:
+        return self.loaded.page
+
+    @property
+    def page_sha256(self) -> str:
+        return str(self.loaded.sha256)
+
+    @property
+    def n_tokens(self) -> int:
+        p = self.loaded.page
+        return int(p.n_tokens) if hasattr(p, "n_tokens") else int(p.envelope.n_pos)
+
+
+@dataclass(frozen=True)
 class PreparedMongrelKVInjection:
-    """Verified, immutable MongrelKV injection payload attached to an oMLX Request."""
+    """Verified, immutable MongrelKV injection payload (single or multi-page) attached to a Request."""
 
     loaded: Any
     pos_offset: int
@@ -380,6 +741,8 @@ class PreparedMongrelKVInjection:
     policy_digest: str = ""
     model_key: Any = None
     page_cache: Any = None
+    pages: tuple[PreparedMongrelKVPage, ...] = ()
+    max_decoded_bytes: int | None = None
 
     @property
     def page(self) -> Any:
@@ -388,6 +751,29 @@ class PreparedMongrelKVInjection:
     @property
     def page_sha256(self) -> str:
         return str(self.loaded.sha256)
+
+    @property
+    def resolved_pages(self) -> tuple[PreparedMongrelKVPage, ...]:
+        if self.pages:
+            return self.pages
+        return (
+            PreparedMongrelKVPage(
+                loaded=self.loaded,
+                pos_offset=self.pos_offset,
+                page_ref=self.page_ref,
+                raw_blob=self.raw_blob,
+                raw_blob_loader=self.raw_blob_loader,
+                policy_digest=self.policy_digest,
+            ),
+        )
+
+    @property
+    def is_multi_page(self) -> bool:
+        return len(self.resolved_pages) > 1
+
+    @property
+    def total_page_tokens(self) -> int:
+        return sum(p.n_tokens for p in self.resolved_pages)
 
 
 def escape_untrusted_cache_salt(cache_salt: str | None) -> str | None:
@@ -404,16 +790,26 @@ def normalize_mongrel_kv_request(
     mongrel_kv_page: str | None = None,
     mongrel_kv_pos_offset: int | None = None,
 ) -> MongrelKVRequestOptions | None:
-    """Normalize structured and flat request fields, rejecting contradictions fail-closed."""
+    """Normalize structured (single or multi-page) and flat request fields, failing closed on contradictions."""
     if mongrel_kv is None and mongrel_kv_page is None and mongrel_kv_pos_offset is None:
         return None
 
     if mongrel_kv is not None:
-        opts = (
-            mongrel_kv
-            if isinstance(mongrel_kv, MongrelKVRequestOptions)
-            else MongrelKVRequestOptions.model_validate(mongrel_kv)
-        )
+        try:
+            opts = (
+                mongrel_kv
+                if isinstance(mongrel_kv, MongrelKVRequestOptions)
+                else MongrelKVRequestOptions.model_validate(mongrel_kv)
+            )
+        except PydanticValidationError as exc:
+            raise InvalidRequestError(str(exc), field="mongrel_kv") from exc
+        if opts.pages is not None:
+            if mongrel_kv_page is not None or mongrel_kv_pos_offset is not None:
+                raise InvalidRequestError(
+                    "mongrel_kv_page and mongrel_kv_pos_offset cannot be combined with mongrel_kv.pages",
+                    field="mongrel_kv",
+                )
+            return opts
         if mongrel_kv_page is not None and mongrel_kv_page != opts.page:
             raise InvalidRequestError(
                 "mongrel_kv_page conflicts with mongrel_kv.page",
@@ -434,10 +830,13 @@ def normalize_mongrel_kv_request(
             "mongrel_kv_pos_offset requires mongrel_kv or mongrel_kv_page",
             field="mongrel_kv",
         )
-    return MongrelKVRequestOptions(
-        page=mongrel_kv_page,
-        pos_offset=0 if mongrel_kv_pos_offset is None else mongrel_kv_pos_offset,
-    )
+    try:
+        return MongrelKVRequestOptions(
+            page=mongrel_kv_page,
+            pos_offset=0 if mongrel_kv_pos_offset is None else mongrel_kv_pos_offset,
+        )
+    except PydanticValidationError as exc:
+        raise InvalidRequestError(str(exc), field="mongrel_kv") from exc
 
 
 def extract_anthropic_system_prompt(system: Any) -> str | None:
@@ -688,6 +1087,7 @@ def enforce_mongrel_kv_thinking_disabled(
     chat_template_kwargs: Any = None,
     thinking_type: str | None = None,
     engine_enable_thinking: bool | None = None,
+    is_completions: bool = False,
 ) -> None:
     """Fail closed on ANY client or server thinking/reasoning/effort/budget control."""
 
@@ -860,7 +1260,7 @@ def enforce_mongrel_kv_thinking_disabled(
                         field="chat_template_kwargs",
                     )
 
-    if engine_enable_thinking is True and not ct_explicit_false:
+    if engine_enable_thinking is True and not ct_explicit_false and not is_completions:
         raise InvalidRequestError(
             "MongrelKV pages require enable_thinking=false",
             field="enable_thinking",
@@ -1054,6 +1454,42 @@ def _concrete_layer_count(model: Any, model_layers: Sequence[Any]) -> int:
     return total
 
 
+def _is_mla_latent_attention(attn: Any) -> bool:
+    """Return True for compressed-latent MLA attention modules caching `(c_kv, k_pe)` in KVCache."""
+    if attn is None:
+        return False
+    kv_lora_rank = getattr(attn, "kv_lora_rank", None)
+    qk_rope_head_dim = getattr(attn, "qk_rope_head_dim", None)
+    if (
+        isinstance(kv_lora_rank, bool)
+        or not isinstance(kv_lora_rank, int)
+        or kv_lora_rank <= 0
+    ):
+        return False
+    if (
+        isinstance(qk_rope_head_dim, bool)
+        or not isinstance(qk_rope_head_dim, int)
+        or qk_rope_head_dim < 0
+    ):
+        return False
+    if getattr(attn, "indexer", None) is not None:
+        return False
+    has_latent_proj = (
+        getattr(attn, "embed_q", None) is not None
+        and getattr(attn, "unembed_out", None) is not None
+    )
+    return has_latent_proj or getattr(attn, "is_mla_latent_cache", False) is True
+
+
+def _get_mla_layer_dims(attn: Any) -> tuple[int, int]:
+    """Return `(kv_lora_rank, qk_rope_head_dim)` for a validated MLA attention module."""
+    if not _is_mla_latent_attention(attn):
+        raise MongrelKVCompatibilityError(
+            f"Attention module {type(attn).__name__} is not a supported compressed-latent MLA layer"
+        )
+    return int(attn.kv_lora_rank), int(attn.qk_rope_head_dim)
+
+
 def _classify_model_layer(ml: Any) -> str:
     bt = getattr(ml, "block_type", None)
     if isinstance(bt, str):
@@ -1076,8 +1512,17 @@ def _classify_model_layer(ml: Any) -> str:
     attn = getattr(ml, "self_attn", None) or getattr(ml, "mixer", None)
     if attn is None:
         return "other"
+    if getattr(attn, "kv_lora_rank", None) is not None:
+        return "mla_attention" if _is_mla_latent_attention(attn) else "other"
+    if getattr(attn, "compressor", None) is not None:
+        return "other"
     if not hasattr(attn, "n_kv_heads") and not hasattr(attn, "num_key_value_heads"):
-        return "mamba2"
+        if any(
+            hasattr(attn, attr)
+            for attr in ("conv1d", "ssm_state_size", "A_log", "dt_bias")
+        ):
+            return "mamba2"
+        return "other"
     if getattr(attn, "is_sliding", False):
         return "sliding_attention"
     return "full_attention"
@@ -1206,6 +1651,7 @@ def describe_omlx_mongrelkv_capabilities(model: Any) -> MongrelKVCapabilities:
     swa_ids: list[int] = []
     gdn_ids: list[int] = []
     mamba_ids: list[int] = []
+    mla_ids: list[int] = []
     ple_idx: int | None = None
     for i in range(concrete):
         ml = layers[i]
@@ -1218,14 +1664,28 @@ def describe_omlx_mongrelkv_capabilities(model: Any) -> MongrelKVCapabilities:
             gdn_ids.append(i)
         elif kind == "mamba2":
             mamba_ids.append(i)
+        elif kind == "mla_attention":
+            mla_ids.append(i)
         if getattr(ml, "ple", None) is not None and ple_idx is None:
             ple_idx = i
 
     g_tuple = tuple(global_ids)
     s_tuple = tuple(swa_ids)
+    mla_tuple = tuple(mla_ids)
     all_attn = tuple(sorted(global_ids + swa_ids))
     matched_scopes: list[str] = []
-    if not looped and not gdn_ids and not mamba_ids and global_ids:
+    if (
+        not looped
+        and mla_ids
+        and not global_ids
+        and not swa_ids
+        and not gdn_ids
+        and not mamba_ids
+    ):
+        g_tuple = mla_tuple
+        if 1 <= len(mla_ids) <= MAX_GENERIC_GLOBAL_LAYERS:
+            matched_scopes.append(GENERIC_MLA_SCOPE)
+    elif not looped and not gdn_ids and not mamba_ids and not mla_ids and global_ids:
         # Prefer global-only sparse scopes (e.g. fa_5_11_17_23) before dense all-layer scopes.
         for scope_name, scope_layers in SCOPE_LAYERS.items():
             if tuple(scope_layers) == g_tuple:
@@ -1239,13 +1699,15 @@ def describe_omlx_mongrelkv_capabilities(model: Any) -> MongrelKVCapabilities:
 
     if looped:
         arch = "looped_unsupported"
-    elif gdn_ids and not mamba_ids and not swa_ids:
+    elif mla_ids and not global_ids and not swa_ids and not gdn_ids and not mamba_ids:
+        arch = "deepseek_mla"
+    elif gdn_ids and not mamba_ids and not swa_ids and not mla_ids:
         arch = "qwen4_hybrid"
-    elif mamba_ids and not gdn_ids and not swa_ids:
+    elif mamba_ids and not gdn_ids and not swa_ids and not mla_ids:
         arch = "nemotron_h_cascade"
-    elif swa_ids and global_ids and not gdn_ids and not mamba_ids:
+    elif swa_ids and global_ids and not gdn_ids and not mamba_ids and not mla_ids:
         arch = "gemma4"
-    elif global_ids and not swa_ids and not gdn_ids and not mamba_ids:
+    elif global_ids and not swa_ids and not gdn_ids and not mamba_ids and not mla_ids:
         arch = "standard_transformer"
     else:
         arch = "unsupported"
@@ -1269,6 +1731,7 @@ def describe_omlx_mongrelkv_capabilities(model: Any) -> MongrelKVCapabilities:
         swa_layers=s_tuple,
         gdn_layers=tuple(gdn_ids),
         mamba2_layers=tuple(mamba_ids),
+        mla_layers=mla_tuple,
         ple_layer_index=ple_idx,
         supported_mkkv_scopes=tuple(matched_scopes),
     )
@@ -1418,7 +1881,11 @@ def _infer_layer_rope_params(
                         raise MongrelKVCompatibilityError(
                             f"Unsupported RoPE factor {factor!r} for rope_type='default' on layer {layer_idx}"
                         )
-                    traditional = bool(getattr(cfg, "rope_traditional", False))
+                    traditional = bool(
+                        getattr(
+                            rope, "traditional", getattr(cfg, "rope_traditional", False)
+                        )
+                    )
                     return (
                         int(round(head_dim * prf)),
                         base,
@@ -1854,6 +2321,39 @@ class _BoundedLruCache:
             self._total_bytes += cost
             return True
 
+    def delete(self, key: Any) -> bool:
+        with self._lock:
+            prev = self._items.pop(key, None)
+            if prev is None:
+                return False
+            self._total_bytes -= prev[1]
+            return True
+
+    def delete_matching(self, predicate: Callable[[Any], bool]) -> int:
+        with self._lock:
+            to_del = [k for k in self._items if predicate(k)]
+            for k in to_del:
+                _, cost = self._items.pop(k)
+                self._total_bytes -= cost
+            return len(to_del)
+
+    def contains(self, key: Any) -> bool:
+        with self._lock:
+            return key in self._items
+
+    def has_matching(self, predicate: Callable[[Any], bool]) -> bool:
+        with self._lock:
+            return any(predicate(k) for k in self._items)
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "entries": len(self._items),
+                "bytes": self._total_bytes,
+                "max_entries": self.max_entries,
+                "max_bytes": self.max_bytes,
+            }
+
     def clear(self) -> None:
         with self._lock:
             self._items.clear()
@@ -1951,15 +2451,196 @@ def _compute_policy_digest(
     return h.hexdigest()
 
 
+def _parse_bool_env(names: Sequence[str], default: bool = False) -> bool:
+    for name in names:
+        raw = os.environ.get(name)
+        if raw is None or not raw.strip():
+            continue
+        low = raw.strip().lower()
+        if low in ("1", "true", "yes", "on"):
+            return True
+        if low in ("0", "false", "no", "off"):
+            return False
+    return default
+
+
+@dataclass(frozen=True)
+class _FileStatIdentity:
+    """POSIX stat identity capturing dev, ino, size, mtime_ns, and ctime_ns."""
+
+    dev: int
+    ino: int
+    size: int
+    mtime_ns: int
+    ctime_ns: int
+
+
+@dataclass(frozen=True)
+class _BundleStatIdentity:
+    """Stat identity across the page blob and optional manifest / .raw sidecars."""
+
+    page: _FileStatIdentity
+    manifest: _FileStatIdentity | None = None
+    raw_sidecar: _FileStatIdentity | None = None
+
+
+@dataclass(frozen=True)
+class _PathMetaEntry:
+    """Lightweight stat-verified metadata cache entry (never retains raw page blobs)."""
+
+    bundle_id: _BundleStatIdentity
+    summary: _VerifiedPageSummary
+    canonical_path: str
+
+
+def _stat_identity_from_stat_result(st: os.stat_result) -> _FileStatIdentity:
+    return _FileStatIdentity(
+        dev=int(st.st_dev),
+        ino=int(st.st_ino),
+        size=int(st.st_size),
+        mtime_ns=int(st.st_mtime_ns),
+        ctime_ns=int(st.st_ctime_ns),
+    )
+
+
+def _stat_confined_leaf_fd(
+    parent_fd: int,
+    leaf: str,
+    max_bytes: int,
+    label: str,
+    *,
+    optional: bool = False,
+    override_hint: str | None = None,
+) -> _FileStatIdentity | None:
+    """Stat a regular file inside pinned `parent_fd` with `follow_symlinks=False` (fail closed)."""
+    from mongrelkv import security as _mk_sec
+
+    if not leaf or "/" in leaf or "\\" in leaf or "\x00" in leaf or leaf in (".", ".."):
+        raise MongrelKVSecurityError(f"Invalid leaf filename: {leaf!r}")
+    try:
+        st = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        if optional:
+            return None
+        raise MongrelKVSecurityError(f"MongrelKV file not found: {label}") from None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise MongrelKVSecurityError(
+                f"Refusing to open symlinked file: {label}"
+            ) from exc
+        raise MongrelKVValidationError(f"Cannot stat {label}: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise MongrelKVSecurityError(f"Refusing to open symlinked file: {label}")
+    if not stat.S_ISREG(st.st_mode):
+        raise MongrelKVSecurityError(f"Path is not a regular file: {label}")
+    if st.st_size > max_bytes:
+        blob_hint_const = getattr(_mk_sec, "_BLOB_LIMIT_OVERRIDE_HINT", None)
+        blob_hint_fn = getattr(_mk_sec, "_blob_limit_override_hint", None)
+        fmt_fn = getattr(_mk_sec, "_format_ceiling_error", None)
+        hint = (
+            blob_hint_fn(st.st_size)
+            if (override_hint == blob_hint_const and callable(blob_hint_fn))
+            else override_hint
+        )
+        msg = f"File {label} size {st.st_size} exceeds {max_bytes}-byte ceiling"
+        if callable(fmt_fn):
+            msg = fmt_fn(msg, hint, required_bytes=st.st_size)
+        elif hint:
+            msg = f"{msg} ({hint})"
+        raise MongrelKVValidationError(msg)
+    return _stat_identity_from_stat_result(st)
+
+
+def _read_confined_leaf_fd_with_id(
+    parent_fd: int,
+    leaf: str,
+    max_bytes: int,
+    label: str,
+    *,
+    optional: bool = False,
+    override_hint: str | None = None,
+) -> tuple[bytes | None, _FileStatIdentity | None]:
+    """Read a regular file inside pinned `parent_fd` with `O_NOFOLLOW` and pre/post `fstat`."""
+    from mongrelkv import security as _mk_sec
+
+    if not leaf or "/" in leaf or "\\" in leaf or "\x00" in leaf or leaf in (".", ".."):
+        raise MongrelKVSecurityError(f"Invalid leaf filename: {leaf!r}")
+    leaf_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(leaf, leaf_flags, dir_fd=parent_fd)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT and optional:
+            return None, None
+        if exc.errno == errno.ENOENT:
+            raise MongrelKVSecurityError(f"MongrelKV file not found: {label}") from None
+        if exc.errno == errno.ELOOP:
+            raise MongrelKVSecurityError(
+                f"Refusing to open symlinked file: {label}"
+            ) from exc
+        if exc.errno == errno.ENXIO:
+            raise MongrelKVSecurityError(
+                f"Refusing to open non-regular file (FIFO/device): {label}"
+            ) from exc
+        raise MongrelKVValidationError(f"Cannot open {label}: {exc}") from exc
+    file_id: _FileStatIdentity | None = None
+    blob_hint_const = getattr(_mk_sec, "_BLOB_LIMIT_OVERRIDE_HINT", None)
+    blob_hint_fn = getattr(_mk_sec, "_blob_limit_override_hint", None)
+    fmt_fn = getattr(_mk_sec, "_format_ceiling_error", None)
+    try:
+        st_pre = os.fstat(fd)
+        if not stat.S_ISREG(st_pre.st_mode):
+            raise MongrelKVSecurityError(f"Path is not a regular file: {label}")
+        if st_pre.st_size > max_bytes:
+            hint = (
+                blob_hint_fn(st_pre.st_size)
+                if (override_hint == blob_hint_const and callable(blob_hint_fn))
+                else override_hint
+            )
+            msg = f"File {label} size {st_pre.st_size} exceeds {max_bytes}-byte ceiling"
+            if callable(fmt_fn):
+                msg = fmt_fn(msg, hint, required_bytes=st_pre.st_size)
+            elif hint:
+                msg = f"{msg} ({hint})"
+            raise MongrelKVValidationError(msg)
+        id_pre = _stat_identity_from_stat_result(st_pre)
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            data = f.read(max_bytes + 1)
+            st_post = os.fstat(f.fileno())
+            if stat.S_ISREG(st_post.st_mode):
+                id_post = _stat_identity_from_stat_result(st_post)
+                if id_pre == id_post and len(data) == id_post.size:
+                    file_id = id_post
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(data) > max_bytes:
+        msg = f"File {label} exceeded {max_bytes}-byte ceiling during read"
+        if callable(fmt_fn):
+            msg = fmt_fn(msg, override_hint)
+        elif override_hint:
+            msg = f"{msg} ({override_hint})"
+        raise MongrelKVValidationError(msg)
+    return data, file_id
+
+
 class MongrelKVPageCache:
-    """Bounded TOCTOU-safe digest cache, opt-in immutable path cache, and tenant-isolated MLX cache."""
+    """Bounded TOCTOU-safe digest cache, stat-verified path-meta cache, opt-in immutable path cache, and tenant-isolated MLX cache."""
 
     def __init__(
         self,
         *,
         immutable_page_cache: bool = False,
+        strict_disk_reverify: bool | None = None,
         digest_cache_max_entries: int = DEFAULT_DIGEST_CACHE_MAX_ENTRIES,
         digest_cache_max_bytes: int = DEFAULT_DIGEST_CACHE_MAX_BYTES,
+        path_meta_cache_max_entries: int = DEFAULT_PATH_META_CACHE_MAX_ENTRIES,
+        path_meta_cache_max_bytes: int = DEFAULT_PATH_META_CACHE_MAX_BYTES,
         immutable_cache_max_entries: int = DEFAULT_IMMUTABLE_CACHE_MAX_ENTRIES,
         immutable_cache_max_bytes: int = DEFAULT_IMMUTABLE_CACHE_MAX_BYTES,
         hydrated_cache_max_entries: int = DEFAULT_HYDRATED_CACHE_MAX_ENTRIES,
@@ -1967,9 +2648,25 @@ class MongrelKVPageCache:
     ) -> None:
         if not isinstance(immutable_page_cache, bool):
             raise MongrelKVValidationError("immutable_page_cache must be a bool")
+        if strict_disk_reverify is None:
+            resolved_strict = _parse_bool_env(
+                (
+                    "MONGRELKV_STRICT_DISK_REVERIFY",
+                    "OMLX_MONGRELKV_STRICT_DISK_REVERIFY",
+                ),
+                False,
+            )
+        elif isinstance(strict_disk_reverify, bool):
+            resolved_strict = strict_disk_reverify
+        else:
+            raise MongrelKVValidationError("strict_disk_reverify must be a bool")
         self.immutable_page_cache = immutable_page_cache
+        self.strict_disk_reverify = resolved_strict
         self.digest_cache = _BoundedLruCache(
             digest_cache_max_entries, digest_cache_max_bytes
+        )
+        self.path_meta_cache = _BoundedLruCache(
+            path_meta_cache_max_entries, path_meta_cache_max_bytes
         )
         self.immutable_path_cache = _BoundedLruCache(
             immutable_cache_max_entries, immutable_cache_max_bytes
@@ -1978,7 +2675,11 @@ class MongrelKVPageCache:
             hydrated_cache_max_entries, hydrated_cache_max_bytes
         )
         self._gen_lock = threading.Lock()
+        self._path_meta_generation = 0
+        self._tenant_path_meta_generations: dict[str, int] = {}
         self._immutable_generation = 0
+        self._immutable_path_epoch = 0
+        self._tenant_immutable_generations: dict[str, int] = {}
         self._hydrated_generation = 0
         self.stats: dict[str, int] = {
             "digest_hits": 0,
@@ -1987,33 +2688,227 @@ class MongrelKVPageCache:
             "immutable_misses": 0,
             "hydrated_hits": 0,
             "hydrated_misses": 0,
+            "stat_fast_path_hits": 0,
+            "stat_fast_path_misses": 0,
+            "stat_stale_evictions": 0,
         }
+
+    @property
+    def path_meta_generation(self) -> int:
+        with self._gen_lock:
+            return self._path_meta_generation
+
+    def invalidate_path_meta_cache(self) -> int:
+        with self._gen_lock:
+            self._path_meta_generation += 1
+            gen = self._path_meta_generation
+            self.path_meta_cache.clear()
+        return gen
 
     def invalidate_immutable_page_cache(self) -> int:
         with self._gen_lock:
             self._immutable_generation += 1
             gen = self._immutable_generation
-        self.immutable_path_cache.clear()
+            self.immutable_path_cache.clear()
         return gen
 
     def invalidate_hydrated_cache(self) -> int:
         with self._gen_lock:
             self._hydrated_generation += 1
             gen = self._hydrated_generation
-        self.hydrated_cache.clear()
+            self.hydrated_cache.clear()
         return gen
+
+    def _path_meta_epoch(self, tenant_id: str) -> tuple[int, int]:
+        with self._gen_lock:
+            return (
+                self._path_meta_generation,
+                self._tenant_path_meta_generations.get(tenant_id, 0),
+            )
+
+    def _immutable_epoch(self, tenant_id: str) -> tuple[int, int, int]:
+        with self._gen_lock:
+            return (
+                self._immutable_generation,
+                self._immutable_path_epoch,
+                self._tenant_immutable_generations.get(tenant_id, 0),
+            )
+
+    def _put_path_meta_if_epoch_matches(
+        self,
+        tenant_id: str,
+        expected_epoch: tuple[int, int],
+        key: Any,
+        entry: _PathMetaEntry,
+        est_bytes: int,
+    ) -> bool:
+        """Atomically insert into `path_meta_cache` iff no concurrent invalidation bumped the epoch."""
+        with self._gen_lock:
+            cur_epoch = (
+                self._path_meta_generation,
+                self._tenant_path_meta_generations.get(tenant_id, 0),
+            )
+            if cur_epoch != expected_epoch:
+                return False
+            return self.path_meta_cache.put(key, entry, est_bytes)
+
+    def _put_immutable_if_epoch_matches(
+        self,
+        tenant_id: str,
+        expected_epoch: tuple[int, int, int],
+        key: Any,
+        summary: _VerifiedPageSummary,
+        est_bytes: int,
+    ) -> bool:
+        """Atomically insert into `immutable_path_cache` iff no concurrent invalidation bumped the epoch."""
+        with self._gen_lock:
+            cur_epoch = (
+                self._immutable_generation,
+                self._immutable_path_epoch,
+                self._tenant_immutable_generations.get(tenant_id, 0),
+            )
+            if cur_epoch != expected_epoch:
+                return False
+            return self.immutable_path_cache.put(key, summary, est_bytes)
+
+    def invalidate_tenant(self, tenant_id: str) -> None:
+        """Atomically invalidate path-meta, immutable-path, and hydrated caches for `tenant_id`."""
+        with self._gen_lock:
+            self._tenant_path_meta_generations[tenant_id] = (
+                self._tenant_path_meta_generations.get(tenant_id, 0) + 1
+            )
+            self._tenant_immutable_generations[tenant_id] = (
+                self._tenant_immutable_generations.get(tenant_id, 0) + 1
+            )
+            self.path_meta_cache.delete_matching(
+                lambda k: isinstance(k, tuple) and len(k) > 0 and k[0] == tenant_id
+            )
+            self.immutable_path_cache.delete_matching(
+                lambda k: isinstance(k, tuple) and len(k) >= 3 and k[2] == tenant_id
+            )
+            self.hydrated_cache.delete_matching(
+                lambda k: isinstance(k, tuple) and len(k) > 0 and k[0] == tenant_id
+            )
+
+    def invalidate_path(
+        self,
+        path: str | Path,
+        *,
+        tenant_id: str | None = None,
+        allowed_dir: str | Path | None = None,
+    ) -> None:
+        """Atomically invalidate cached path-meta and immutable-path entries matching `path`."""
+        path_str = str(path)
+        norm_rel = os.path.normpath(path_str)
+        is_abs = os.path.isabs(path_str)
+        canon_candidates = {path_str, norm_rel}
+        if allowed_dir is not None:
+            try:
+                resolved_root = str(Path(allowed_dir).resolve(strict=True))
+                canon_candidates.add(os.path.normpath(os.path.join(resolved_root, norm_rel)))
+            except OSError:
+                resolved_root = str(Path(allowed_dir).resolve(strict=False))
+                canon_candidates.add(os.path.normpath(os.path.join(resolved_root, norm_rel)))
+        with self._gen_lock:
+            if tenant_id is None:
+                self._path_meta_generation += 1
+                self._immutable_path_epoch += 1
+            else:
+                self._tenant_path_meta_generations[tenant_id] = (
+                    self._tenant_path_meta_generations.get(tenant_id, 0) + 1
+                )
+                self._tenant_immutable_generations[tenant_id] = (
+                    self._tenant_immutable_generations.get(tenant_id, 0) + 1
+                )
+            self.path_meta_cache.delete_matching(
+                lambda k: (
+                    isinstance(k, tuple)
+                    and len(k) >= 3
+                    and (tenant_id is None or k[0] == tenant_id)
+                    and (
+                        k[1] in canon_candidates
+                        or (
+                            allowed_dir is None
+                            and not is_abs
+                            and isinstance(k[2], str)
+                            and os.path.normpath(os.path.join(k[2], norm_rel)) == k[1]
+                        )
+                    )
+                )
+            )
+            self.immutable_path_cache.delete_matching(
+                lambda k: (
+                    isinstance(k, tuple)
+                    and len(k) >= 3
+                    and (tenant_id is None or k[2] == tenant_id)
+                    and (
+                        k[1] in canon_candidates
+                        or (
+                            isinstance(k[1], str)
+                            and os.path.normpath(k[1]) in canon_candidates
+                        )
+                        or (
+                            isinstance(k[0], str)
+                            and isinstance(k[1], str)
+                            and os.path.normpath(os.path.join(k[0], k[1]))
+                            in canon_candidates
+                        )
+                    )
+                )
+            )
 
     def clear(self) -> None:
         self.digest_cache.clear()
+        self.invalidate_path_meta_cache()
         self.invalidate_immutable_page_cache()
         self.invalidate_hydrated_cache()
 
+    def get_cache_stats(self) -> dict[str, dict[str, int]]:
+        """Return bounded LRU hit/miss/eviction/byte telemetry for all caches."""
+        return {
+            "digest_cache": self.digest_cache.stats(),
+            "path_meta_cache": self.path_meta_cache.stats(),
+            "immutable_path_cache": self.immutable_path_cache.stats(),
+            "hydrated_cache": self.hydrated_cache.stats(),
+            "stat_fast_path": {
+                "hits": self.stats["stat_fast_path_hits"],
+                "misses": self.stats["stat_fast_path_misses"],
+                "stale_evictions": self.stats["stat_stale_evictions"],
+            },
+        }
+
+    def _has_hydrated_for_summary(
+        self,
+        summary: _VerifiedPageSummary,
+        *,
+        tenant_id: str,
+        policy_digest: str,
+        model_key: str | None = None,
+        kv_dtype: str | None = None,
+        delta_pos: int | None = None,
+    ) -> bool:
+        if self.hydrated_cache.max_entries <= 0 or self.hydrated_cache.max_bytes <= 0:
+            return False
+        return self.hydrated_cache.has_matching(
+            lambda k: (
+                isinstance(k, tuple)
+                and len(k) >= 6
+                and k[0] == tenant_id
+                and k[1] == policy_digest
+                and (model_key is None or k[2] == model_key)
+                and k[3] == summary.sha256
+                and (kv_dtype is None or k[4] == kv_dtype)
+                and (delta_pos is None or k[5] == delta_pos)
+            )
+        )
+
     @staticmethod
-    def _read_page_bundle(
+    def _stat_page_bundle(
         path: str | Path,
         *,
         allowed_dir: str | Path,
-    ) -> tuple[bytes, bytes | None, bytes | None, Path]:
+        max_blob_bytes: int | None = None,
+    ) -> tuple[_BundleStatIdentity, str, Path]:
         from mongrelkv import security as _mk_sec
 
         parent_fd, leaf, resolved = _mk_sec._open_confined_parent_dirfd(
@@ -2022,12 +2917,16 @@ class MongrelKVPageCache:
         try:
             resolve_blob = getattr(_mk_sec, "resolve_max_blob_bytes", None)
             max_blob = (
-                int(resolve_blob())
+                int(resolve_blob(max_blob_bytes))
                 if callable(resolve_blob)
-                else int(_mk_sec.MAX_MONGREL_KV_BLOB_BYTES)
+                else int(
+                    max_blob_bytes
+                    if max_blob_bytes is not None
+                    else _mk_sec.MAX_MONGREL_KV_BLOB_BYTES
+                )
             )
             blob_hint = getattr(_mk_sec, "_BLOB_LIMIT_OVERRIDE_HINT", None)
-            raw_blob = _mk_sec._read_confined_leaf(
+            page_id = _stat_confined_leaf_fd(
                 parent_fd,
                 leaf,
                 max_blob,
@@ -2035,13 +2934,13 @@ class MongrelKVPageCache:
                 optional=False,
                 override_hint=blob_hint,
             )
-            assert raw_blob is not None
+            assert page_id is not None
             stem = (
                 leaf[: leaf.rfind(".")]
                 if "." in leaf and leaf.rfind(".") > 0
                 else leaf
             )
-            raw_sidecar = _mk_sec._read_confined_leaf(
+            raw_sidecar_id = _stat_confined_leaf_fd(
                 parent_fd,
                 f"{stem}.raw",
                 max_blob,
@@ -2049,15 +2948,18 @@ class MongrelKVPageCache:
                 optional=True,
                 override_hint=blob_hint,
             )
-            raw_manifest = _mk_sec._read_confined_leaf(
+            manifest_id = _stat_confined_leaf_fd(
                 parent_fd,
                 f"{stem}.manifest.json",
                 int(_mk_sec.MAX_MANIFEST_BYTES),
                 f"{stem}.manifest.json",
                 optional=True,
             )
-            if raw_manifest is None and f"{leaf}.manifest.json" != f"{stem}.manifest.json":
-                raw_manifest = _mk_sec._read_confined_leaf(
+            if (
+                manifest_id is None
+                and f"{leaf}.manifest.json" != f"{stem}.manifest.json"
+            ):
+                manifest_id = _stat_confined_leaf_fd(
                     parent_fd,
                     f"{leaf}.manifest.json",
                     int(_mk_sec.MAX_MANIFEST_BYTES),
@@ -2066,6 +2968,119 @@ class MongrelKVPageCache:
                 )
         finally:
             os.close(parent_fd)
+        return (
+            _BundleStatIdentity(
+                page=page_id,
+                manifest=manifest_id,
+                raw_sidecar=raw_sidecar_id,
+            ),
+            str(resolved),
+            resolved,
+        )
+
+    @staticmethod
+    def _read_page_bundle_with_id(
+        path: str | Path,
+        *,
+        allowed_dir: str | Path,
+        max_blob_bytes: int | None = None,
+    ) -> tuple[
+        bytes,
+        bytes | None,
+        bytes | None,
+        Path,
+        _BundleStatIdentity | None,
+        str,
+    ]:
+        from mongrelkv import security as _mk_sec
+
+        parent_fd, leaf, resolved = _mk_sec._open_confined_parent_dirfd(
+            allowed_dir, str(path)
+        )
+        bundle_id_ok = True
+        try:
+            resolve_blob = getattr(_mk_sec, "resolve_max_blob_bytes", None)
+            max_blob = (
+                int(resolve_blob(max_blob_bytes))
+                if callable(resolve_blob)
+                else int(
+                    max_blob_bytes
+                    if max_blob_bytes is not None
+                    else _mk_sec.MAX_MONGREL_KV_BLOB_BYTES
+                )
+            )
+            blob_hint = getattr(_mk_sec, "_BLOB_LIMIT_OVERRIDE_HINT", None)
+            raw_blob, page_id = _read_confined_leaf_fd_with_id(
+                parent_fd,
+                leaf,
+                max_blob,
+                str(path),
+                optional=False,
+                override_hint=blob_hint,
+            )
+            assert raw_blob is not None
+            if page_id is None:
+                bundle_id_ok = False
+            stem = (
+                leaf[: leaf.rfind(".")]
+                if "." in leaf and leaf.rfind(".") > 0
+                else leaf
+            )
+            raw_sidecar, raw_sidecar_id = _read_confined_leaf_fd_with_id(
+                parent_fd,
+                f"{stem}.raw",
+                max_blob,
+                f"{stem}.raw",
+                optional=True,
+                override_hint=blob_hint,
+            )
+            if raw_sidecar is not None and raw_sidecar_id is None:
+                bundle_id_ok = False
+            raw_manifest, manifest_id = _read_confined_leaf_fd_with_id(
+                parent_fd,
+                f"{stem}.manifest.json",
+                int(_mk_sec.MAX_MANIFEST_BYTES),
+                f"{stem}.manifest.json",
+                optional=True,
+            )
+            if (
+                raw_manifest is None
+                and f"{leaf}.manifest.json" != f"{stem}.manifest.json"
+            ):
+                raw_manifest, manifest_id = _read_confined_leaf_fd_with_id(
+                    parent_fd,
+                    f"{leaf}.manifest.json",
+                    int(_mk_sec.MAX_MANIFEST_BYTES),
+                    f"{leaf}.manifest.json",
+                    optional=True,
+                )
+            if raw_manifest is not None and manifest_id is None:
+                bundle_id_ok = False
+        finally:
+            os.close(parent_fd)
+        bundle_id = (
+            _BundleStatIdentity(
+                page=page_id,
+                manifest=manifest_id,
+                raw_sidecar=raw_sidecar_id,
+            )
+            if (bundle_id_ok and page_id is not None)
+            else None
+        )
+        return raw_blob, raw_manifest, raw_sidecar, resolved, bundle_id, str(resolved)
+
+    @staticmethod
+    def _read_page_bundle(
+        path: str | Path,
+        *,
+        allowed_dir: str | Path,
+        max_blob_bytes: int | None = None,
+    ) -> tuple[bytes, bytes | None, bytes | None, Path]:
+        raw_blob, raw_manifest, raw_sidecar, resolved, _, _ = (
+            MongrelKVPageCache._read_page_bundle_with_id(
+                path, allowed_dir=allowed_dir, max_blob_bytes=max_blob_bytes
+            )
+        )
         return raw_blob, raw_manifest, raw_sidecar, resolved
 
     def _recheck_summary_constraints(
@@ -2080,9 +3095,61 @@ class MongrelKVPageCache:
         expected_tokenizer_fingerprint: str | bytes | None = None,
         expected_adapter_fingerprint: str | bytes | None = None,
         expected_prefix_token_sha256: str | bytes | None = None,
+        hmac_required: bool = False,
         require_manifest: bool = False,
         current_unix_ts: int | None = None,
+        max_blob_bytes: int | None = None,
+        max_decoded_bytes: int | None = None,
     ) -> None:
+        from mongrelkv import security as _mk_sec
+
+        if hmac_required and not summary.hmac_verified:
+            raise MongrelKVSecurityError(
+                "Cached MongrelKV summary was not HMAC-verified under an HMAC-required policy"
+            )
+
+        resolve_blob = getattr(_mk_sec, "resolve_max_blob_bytes", None)
+        eff_max_blob = (
+            int(resolve_blob(max_blob_bytes))
+            if callable(resolve_blob)
+            else int(
+                max_blob_bytes
+                if max_blob_bytes is not None
+                else _mk_sec.MAX_MONGREL_KV_BLOB_BYTES
+            )
+        )
+        eff_max_decoded = (
+            int(resolve_max_decoded_bytes(max_decoded_bytes))
+            if callable(resolve_max_decoded_bytes)
+            else int(
+                max_decoded_bytes
+                if max_decoded_bytes is not None
+                else 4 * 1024 * 1024 * 1024
+            )
+        )
+        fmt_fn = getattr(_mk_sec, "_format_ceiling_error", None)
+        if summary.nbytes > eff_max_blob:
+            blob_hint_fn = getattr(_mk_sec, "_blob_limit_override_hint", None)
+            hint = blob_hint_fn(summary.nbytes) if callable(blob_hint_fn) else None
+            msg = f"MKKV blob length {summary.nbytes} exceeds {eff_max_blob} bytes"
+            if callable(fmt_fn):
+                msg = fmt_fn(msg, hint)
+            elif hint:
+                msg = f"{msg} ({hint})"
+            raise MongrelKVValidationError(msg)
+        if isinstance(summary.page_metadata, MongrelKVPage):
+            dec_bytes = _mkkv_page_decoded_fp32_bytes(summary.page_metadata)
+            if dec_bytes > eff_max_decoded:
+                dec_hint_fn = getattr(_mk_sec, "_decoded_limit_override_hint", None)
+                hint = dec_hint_fn(dec_bytes) if callable(dec_hint_fn) else None
+                msg = (
+                    f"MKKV decoded FP32 size {dec_bytes} exceeds {eff_max_decoded} bytes"
+                )
+                if callable(fmt_fn):
+                    msg = fmt_fn(msg, hint)
+                elif hint:
+                    msg = f"{msg} ({hint})"
+                raise MongrelKVValidationError(msg)
         verify_blob_digests(
             b"",
             expected_sha256=expected_sha256,
@@ -2134,9 +3201,41 @@ class MongrelKVPageCache:
         strict_bolt_geometry: bool = False,
         current_unix_ts: int | None = None,
         enforce_manifest_validity_ts: int | None = None,
+        max_blob_bytes: int | None = None,
+        max_decoded_bytes: int | None = None,
+        strict_disk_reverify: bool | None = None,
+        model_key: Any | None = None,
+        kv_dtype: str | None = None,
+        pos_offset: int | None = None,
     ) -> tuple[_VerifiedPageSummary, bytes | None, str]:
-        """Load & verify page metadata with zero tensor dequant (TOCTOU-safe by default)."""
+        """Verify page metadata via TOCTOU-safe stat-verified hydrated-first fast path, digest cache, or opt-in immutable cache."""
         from mongrelkv import security as _mk_sec
+
+        resolve_blob = getattr(_mk_sec, "resolve_max_blob_bytes", None)
+        eff_max_blob = (
+            int(resolve_blob(max_blob_bytes))
+            if callable(resolve_blob)
+            else int(
+                max_blob_bytes
+                if max_blob_bytes is not None
+                else _mk_sec.MAX_MONGREL_KV_BLOB_BYTES
+            )
+        )
+        eff_max_decoded = (
+            int(resolve_max_decoded_bytes(max_decoded_bytes))
+            if callable(resolve_max_decoded_bytes)
+            else int(
+                max_decoded_bytes
+                if max_decoded_bytes is not None
+                else 4 * 1024 * 1024 * 1024
+            )
+        )
+        if strict_disk_reverify is None:
+            strict = self.strict_disk_reverify
+        elif isinstance(strict_disk_reverify, bool):
+            strict = strict_disk_reverify
+        else:
+            raise MongrelKVValidationError("strict_disk_reverify must be a bool")
 
         policy_digest = _compute_policy_digest(
             hmac_key=hmac_key,
@@ -2149,13 +3248,16 @@ class MongrelKVPageCache:
             require_manifest=require_manifest,
             strict_bolt_geometry=strict_bolt_geometry,
         )
+        norm_tenant = tenant_id or ""
+        allowed_dir_key = str(Path(allowed_dir).resolve(strict=False))
+        model_key_str = str(model_key) if model_key is not None else None
 
         # Opt-in immutable path cache (disabled by default: immutable_page_cache=False).
-        if self.immutable_page_cache:
+        if self.immutable_page_cache and not strict:
             imm_key = (
-                str(Path(allowed_dir).resolve(strict=False)),
+                allowed_dir_key,
                 str(path),
-                tenant_id or "",
+                norm_tenant,
                 policy_digest,
                 bool(strict_bolt_geometry),
             )
@@ -2180,16 +3282,103 @@ class MongrelKVPageCache:
                     expected_tokenizer_fingerprint=expected_tokenizer_fingerprint,
                     expected_adapter_fingerprint=expected_adapter_fingerprint,
                     expected_prefix_token_sha256=expected_prefix_token_sha256,
+                    hmac_required=(hmac_key is not None),
                     require_manifest=require_manifest,
                     current_unix_ts=eff_ts,
+                    max_blob_bytes=eff_max_blob,
+                    max_decoded_bytes=eff_max_decoded,
                 )
                 self.stats["immutable_hits"] += 1
                 return cached_summary, None, policy_digest
             self.stats["immutable_misses"] += 1
 
-        # Default TOCTOU-safe path: always read bytes via confined openat and hash first.
-        raw_blob, raw_manifest, raw_sidecar, resolved = self._read_page_bundle(
-            path, allowed_dir=allowed_dir
+        # Default TOCTOU-safe stat-verified hydrated-first fast path:
+        # stat (dev, ino, size, mtime_ns, ctime_ns) across page + manifest + .raw sidecar
+        # via confined dirfd (follow_symlinks=False); skip full-file read & SHA-256/CRC32
+        # ONLY when all stat identities match AND a matching hydrated MLX entry already exists.
+        if (
+            not self.immutable_page_cache
+            and not strict
+            and self.path_meta_cache.max_entries > 0
+            and self.path_meta_cache.max_bytes > 0
+        ):
+            cur_bundle_id, stat_canon_key, _ = self._stat_page_bundle(
+                path, allowed_dir=allowed_dir, max_blob_bytes=eff_max_blob
+            )
+            meta_key = (
+                norm_tenant,
+                stat_canon_key,
+                allowed_dir_key,
+                policy_digest,
+                bool(strict_bolt_geometry),
+            )
+            cached_meta = self.path_meta_cache.get(meta_key)
+            if cached_meta is not None:
+                if cached_meta.bundle_id != cur_bundle_id:
+                    # Fail-closed eviction on any stat identity mismatch (incl. ctime change).
+                    self.path_meta_cache.delete(meta_key)
+                    self.stats["stat_stale_evictions"] += 1
+                    self.stats["stat_fast_path_misses"] += 1
+                else:
+                    eff_ts = (
+                        current_unix_ts
+                        if current_unix_ts is not None
+                        else (
+                            enforce_manifest_validity_ts
+                            if cached_meta.summary.manifest is not None
+                            else None
+                        )
+                    )
+                    self._recheck_summary_constraints(
+                        cached_meta.summary,
+                        expected_crc32=expected_crc32,
+                        expected_sha256=expected_sha256,
+                        expected_system_prompt_sha256=expected_system_prompt_sha256,
+                        expected_base_fingerprint=expected_base_fingerprint,
+                        expected_model_fingerprint=expected_model_fingerprint,
+                        expected_tokenizer_fingerprint=expected_tokenizer_fingerprint,
+                        expected_adapter_fingerprint=expected_adapter_fingerprint,
+                        expected_prefix_token_sha256=expected_prefix_token_sha256,
+                        hmac_required=(hmac_key is not None),
+                        require_manifest=require_manifest,
+                        current_unix_ts=eff_ts,
+                        max_blob_bytes=eff_max_blob,
+                        max_decoded_bytes=eff_max_decoded,
+                    )
+                    exp_delta: int | None = None
+                    if pos_offset is not None:
+                        if isinstance(cached_meta.summary.page_metadata, MongrelKVPage):
+                            exp_delta = int(pos_offset) - _extract_captured_token_origin(
+                                cached_meta.summary.to_loaded_page()
+                            )
+                        else:
+                            exp_delta = 0
+                    if self._has_hydrated_for_summary(
+                        cached_meta.summary,
+                        tenant_id=norm_tenant,
+                        policy_digest=policy_digest,
+                        model_key=model_key_str,
+                        kv_dtype=kv_dtype,
+                        delta_pos=exp_delta,
+                    ):
+                        self.stats["stat_fast_path_hits"] += 1
+                        return cached_meta.summary, None, policy_digest
+                    self.stats["stat_fast_path_misses"] += 1
+            else:
+                self.stats["stat_fast_path_misses"] += 1
+
+        # Full confined read + pre/post fstat + cryptographic SHA-256/CRC32 verification.
+        meta_gen_before = self._path_meta_epoch(norm_tenant)
+        imm_gen_before = self._immutable_epoch(norm_tenant)
+        (
+            raw_blob,
+            raw_manifest,
+            raw_sidecar,
+            resolved,
+            read_bundle_id,
+            read_canon_key,
+        ) = self._read_page_bundle_with_id(
+            path, allowed_dir=allowed_dir, max_blob_bytes=eff_max_blob
         )
         blob_sha, blob_crc = verify_blob_digests(
             raw_blob,
@@ -2234,19 +3423,42 @@ class MongrelKVPageCache:
                 expected_tokenizer_fingerprint=expected_tokenizer_fingerprint,
                 expected_adapter_fingerprint=expected_adapter_fingerprint,
                 expected_prefix_token_sha256=expected_prefix_token_sha256,
+                hmac_required=(hmac_key is not None),
                 require_manifest=require_manifest,
                 current_unix_ts=eff_ts,
+                max_blob_bytes=eff_max_blob,
+                max_decoded_bytes=eff_max_decoded,
             )
             self.stats["digest_hits"] += 1
-            if self.immutable_page_cache:
+            if self.immutable_page_cache and not strict:
                 imm_key = (
-                    str(Path(allowed_dir).resolve(strict=False)),
+                    allowed_dir_key,
                     str(path),
-                    tenant_id or "",
+                    norm_tenant,
                     policy_digest,
                     bool(strict_bolt_geometry),
                 )
-                self.immutable_path_cache.put(imm_key, hit, hit.est_bytes)
+                self._put_immutable_if_epoch_matches(
+                    norm_tenant, imm_gen_before, imm_key, hit, hit.est_bytes
+                )
+            if not strict and read_bundle_id is not None:
+                self._put_path_meta_if_epoch_matches(
+                    norm_tenant,
+                    meta_gen_before,
+                    (
+                        norm_tenant,
+                        read_canon_key,
+                        allowed_dir_key,
+                        policy_digest,
+                        bool(strict_bolt_geometry),
+                    ),
+                    _PathMetaEntry(
+                        bundle_id=read_bundle_id,
+                        summary=hit,
+                        canonical_path=read_canon_key,
+                    ),
+                    hit.est_bytes,
+                )
             return hit, raw_blob, policy_digest
 
         self.stats["digest_misses"] += 1
@@ -2258,6 +3470,7 @@ class MongrelKVPageCache:
         page_meta = parse_mongrelkv_page_metadata(
             raw_blob,
             strict_bolt_geometry=strict_bolt_geometry,
+            max_decoded_bytes=eff_max_decoded,
         )
         eff_ts = (
             current_unix_ts
@@ -2287,6 +3500,7 @@ class MongrelKVPageCache:
             require_manifest=require_manifest,
             current_unix_ts=eff_ts,
         )
+        page_meta = _strip_page_blob_views(page_meta)
         est_bytes = max(
             1024,
             len(raw_manifest or b"") + 4096,
@@ -2305,15 +3519,35 @@ class MongrelKVPageCache:
             est_bytes=est_bytes,
         )
         self.digest_cache.put(digest_key, summary, est_bytes)
-        if self.immutable_page_cache:
+        if self.immutable_page_cache and not strict:
             imm_key = (
-                str(Path(allowed_dir).resolve(strict=False)),
+                allowed_dir_key,
                 str(path),
-                tenant_id or "",
+                norm_tenant,
                 policy_digest,
                 bool(strict_bolt_geometry),
             )
-            self.immutable_path_cache.put(imm_key, summary, est_bytes)
+            self._put_immutable_if_epoch_matches(
+                norm_tenant, imm_gen_before, imm_key, summary, est_bytes
+            )
+        if not strict and read_bundle_id is not None:
+            self._put_path_meta_if_epoch_matches(
+                norm_tenant,
+                meta_gen_before,
+                (
+                    norm_tenant,
+                    read_canon_key,
+                    allowed_dir_key,
+                    policy_digest,
+                    bool(strict_bolt_geometry),
+                ),
+                _PathMetaEntry(
+                    bundle_id=read_bundle_id,
+                    summary=summary,
+                    canonical_path=read_canon_key,
+                ),
+                est_bytes,
+            )
         return summary, raw_blob, policy_digest
 
     def load_pinned_blob(
@@ -2359,6 +3593,9 @@ def get_default_mongrelkv_page_cache() -> MongrelKVPageCache:
 def configure_default_mongrelkv_page_cache(
     *,
     immutable_page_cache: bool = False,
+    strict_disk_reverify: bool | None = None,
+    path_meta_cache_max_entries: int = DEFAULT_PATH_META_CACHE_MAX_ENTRIES,
+    path_meta_cache_max_bytes: int = DEFAULT_PATH_META_CACHE_MAX_BYTES,
     hydrated_cache_max_entries: int = DEFAULT_HYDRATED_CACHE_MAX_ENTRIES,
     hydrated_cache_max_bytes: int = DEFAULT_HYDRATED_CACHE_MAX_BYTES,
 ) -> MongrelKVPageCache:
@@ -2366,6 +3603,9 @@ def configure_default_mongrelkv_page_cache(
     global _DEFAULT_PAGE_CACHE
     cache = MongrelKVPageCache(
         immutable_page_cache=immutable_page_cache,
+        strict_disk_reverify=strict_disk_reverify,
+        path_meta_cache_max_entries=path_meta_cache_max_entries,
+        path_meta_cache_max_bytes=path_meta_cache_max_bytes,
         hydrated_cache_max_entries=hydrated_cache_max_entries,
         hydrated_cache_max_bytes=hydrated_cache_max_bytes,
     )
@@ -2378,7 +3618,7 @@ def is_complete_pure_gqa_mongrelkv(model: Any, page: Any) -> bool:
     """Return True iff `page` is a complete pure-GQA MKKV page covering every concrete layer."""
     if not HAS_MONGRELKV or not isinstance(page, MongrelKVPage):
         return False
-    if page.has_local_layers:
+    if page.has_local_layers or getattr(page, "is_mla", False):
         return False
     caps = describe_omlx_mongrelkv_capabilities(model)
     if (
@@ -2387,12 +3627,255 @@ def is_complete_pure_gqa_mongrelkv(model: Any, page: Any) -> bool:
         or caps.swa_layers
         or caps.gdn_layers
         or caps.mamba2_layers
+        or caps.mla_layers
         or caps.concrete_layers <= 0
         or len(caps.global_layers) != caps.concrete_layers
     ):
         return False
     page_lids = tuple(sorted(layer.layer_id for layer in page.layers))
     return page_lids == caps.global_layers
+
+
+def _strip_page_blob_views(page: Any) -> Any:
+    """Return a metadata-only copy with raw wire views cleared so raw blobs can be GC'd."""
+    if isinstance(page, MongrelKVPage):
+        stripped_layers = tuple(
+            replace(
+                layer,
+                k_data=None,
+                v_data=None,
+                k_scales_f16=None,
+                v_scales_f16=None,
+            )
+            for layer in page.layers
+        )
+        return replace(page, layers=stripped_layers)
+    if isinstance(page, Qwen4StatePage):
+        stripped_layers = tuple(
+            replace(
+                layer,
+                k_bytes=None,
+                v_bytes=None,
+                gdn=(
+                    replace(layer.gdn, raw_state_bytes=None)
+                    if layer.gdn is not None
+                    else None
+                ),
+            )
+            for layer in page.layers
+        )
+        return replace(page, layers=stripped_layers)
+    if isinstance(page, CascadeStatePage):
+        stripped_attn = tuple(
+            replace(alayer, k_bytes=b"", v_bytes=b"")
+            for alayer in page.attn_layers
+        )
+        stripped_mamba = tuple(
+            replace(mlayer, raw_state_bytes=None)
+            for mlayer in page.mamba_layers
+        )
+        return replace(
+            page,
+            attn_layers=stripped_attn,
+            mamba_layers=stripped_mamba,
+        )
+    return page
+
+
+def _mkkv_page_decoded_fp32_bytes(page: Any) -> int:
+    """Exact worst-case expanded FP32 byte size of an MKKV page (1 plane for MLA, 2 for K+V)."""
+    planes = 1 if getattr(page, "is_mla", False) else 2
+    return sum(
+        int(page.n_tokens) * int(page.n_kv_heads) * int(layer.head_dim) * planes * 4
+        for layer in page.layers
+    )
+
+
+def estimate_mongrelkv_resident_bytes(
+    prepared: PreparedMongrelKVInjection, model: Any
+) -> int:
+    """Estimate peak live MLX memory bytes required to hydrate `prepared`.
+
+    Accounts for:
+    - MKKV single-page hydration: staged/LRU-retained tensors PLUS separate
+      `KVCache` buffers rounded up to `KVCache.step` (256-token blocks).
+    - MKKV multi-page hydration: per-page staged/LRU tensors PLUS concatenated
+      composition tensors PLUS 256-token block-rounded `KVCache` buffers.
+    - Hybrid MHSP/CHSP hydration: 256-token block-rounded attention KV plus
+      FP32 recurrent states (floored at 4x blob bytes for INT8_G32 128/34 expansion).
+    """
+    dtype_name = _infer_model_dtype_name_pure(model)
+    elem_bytes = 4 if dtype_name == "float32" else 2
+    kv_step = 256
+    mkkv_staged_bytes = 0
+    mkkv_total_tokens = 0
+    mkkv_per_token_bytes = 0
+    mkkv_transient_fp32 = 0
+    mkkv_first_pos = int(prepared.pos_offset)
+    hybrid_total = 0
+    for rp in prepared.resolved_pages:
+        pg = rp.page
+        if isinstance(pg, MongrelKVPage):
+            planes = 1 if getattr(pg, "is_mla", False) else 2
+            per_tok = sum(
+                int(pg.n_kv_heads) * int(layer.head_dim) * planes * elem_bytes
+                for layer in pg.layers
+            )
+            mkkv_per_token_bytes = max(mkkv_per_token_bytes, per_tok)
+            mkkv_total_tokens += int(pg.n_tokens)
+            mkkv_staged_bytes += int(pg.n_tokens) * per_tok
+            if elem_bytes < 4 and pg.layers:
+                # Account for transient per-layer FP32 staging tensor before `_cast_checked_mx`.
+                max_layer_fp32 = max(
+                    int(pg.n_tokens)
+                    * int(pg.n_kv_heads)
+                    * int(layer.head_dim)
+                    * planes
+                    * 4
+                    for layer in pg.layers
+                )
+                mkkv_transient_fp32 = max(mkkv_transient_fp32, max_layer_fp32)
+        elif isinstance(pg, Qwen4StatePage):
+            nbytes = int(getattr(rp.loaded, "nbytes", 0))
+            hdr = pg.header
+            n_pos = int(pg.envelope.n_pos)
+            kv_alloc_pos = ((n_pos + kv_step - 1) // kv_step) * kv_step
+            kv_resident = (
+                (int(hdr.n_qsa) + int(hdr.has_mtp))
+                * kv_alloc_pos
+                * int(hdr.n_kv_heads)
+                * int(hdr.head_dim)
+                * 2
+                * elem_bytes
+            )
+            rec_resident = (
+                int(hdr.n_gdn)
+                * (int(hdr.gdn_conv_elements()) + int(hdr.gdn_state_elements()))
+                * 4
+                + (int(hdr.ple_conv_elements()) + int(hdr.nextn_elements())) * 4
+                + int(hdr.n_qsa) * int(hdr.indexer_ring_elements()) * 4
+            )
+            hybrid_total += max(kv_resident + rec_resident, nbytes * 4)
+        elif isinstance(pg, CascadeStatePage):
+            nbytes = int(getattr(rp.loaded, "nbytes", 0))
+            hdr = pg.header
+            n_pos = int(pg.envelope.n_pos)
+            kv_alloc_pos = ((n_pos + kv_step - 1) // kv_step) * kv_step
+            kv_resident = (
+                int(hdr.n_attn)
+                * kv_alloc_pos
+                * int(hdr.n_kv_heads)
+                * int(hdr.head_dim)
+                * 2
+                * elem_bytes
+            )
+            rec_resident = (
+                int(hdr.n_mamba)
+                * (int(hdr.conv_elements()) + int(hdr.ssm_elements()))
+                * 4
+                + int(hdr.hidden) * 4
+            )
+            hybrid_total += max(kv_resident + rec_resident, nbytes * 4)
+        elif hasattr(pg, "envelope"):
+            nbytes = int(getattr(rp.loaded, "nbytes", 0))
+            hybrid_total += nbytes * 4
+    mkkv_peak = 0
+    if mkkv_total_tokens > 0:
+        kv_alloc_tokens = (
+            (mkkv_first_pos + mkkv_total_tokens + kv_step - 1) // kv_step
+        ) * kv_step
+        kv_alloc_bytes = kv_alloc_tokens * mkkv_per_token_bytes
+        staged_mult = 2 if prepared.is_multi_page else 1
+        mkkv_peak = staged_mult * mkkv_staged_bytes + kv_alloc_bytes + mkkv_transient_fp32
+    return mkkv_peak + hybrid_total
+
+
+def _parse_manifest_mla_split(
+    manifest: Mapping[str, Any] | None,
+) -> tuple[int, int] | None:
+    """Parse unique `mla_<kv_lora_rank>_<qk_rope_head_dim>` from manifest position_contract (fail closed)."""
+    if not isinstance(manifest, Mapping):
+        return None
+    pc = manifest.get("position_contract")
+    if not isinstance(pc, str) or not pc:
+        return None
+    lower = pc.lower()
+    marker = "mla_"
+    first_idx = lower.find(marker)
+    if first_idx < 0:
+        return None
+    if lower.find(marker, first_idx + len(marker)) >= 0:
+        raise MongrelKVCompatibilityError(
+            f"Conflicting multiple MLA split declarations in position_contract: {pc!r}"
+        )
+    if first_idx > 0 and lower[first_idx - 1] not in (":", "/", ";", " "):
+        raise MongrelKVCompatibilityError(
+            f"Malformed MLA position_contract split declaration: {pc!r}"
+        )
+    parts = pc[first_idx + len(marker) :].split("_")
+    if (
+        len(parts) != 2
+        or not (1 <= len(parts[0]) <= 6)
+        or not (1 <= len(parts[1]) <= 6)
+        or not parts[0].isascii()
+        or not parts[1].isascii()
+        or not parts[0].isdigit()
+        or not parts[1].isdigit()
+    ):
+        raise MongrelKVCompatibilityError(
+            f"Malformed MLA position_contract split declaration: {pc!r}"
+        )
+    r_val, p_val = int(parts[0]), int(parts[1])
+    if r_val <= 0:
+        raise MongrelKVCompatibilityError(
+            f"Invalid MLA kv_lora_rank in position_contract: {pc!r}"
+        )
+    return r_val, p_val
+
+
+def _validate_mla_layer_split(
+    lid: int,
+    *,
+    kv_lora_rank: int,
+    qk_rope_head_dim: int,
+    layer_head_dim: int,
+    layer_quant: Any,
+    manifest: Mapping[str, Any] | None = None,
+) -> None:
+    """Enforce fail-closed MLA `(kv_lora_rank, qk_rope_head_dim)` split compatibility."""
+    exp_mla_hd = kv_lora_rank + qk_rope_head_dim
+    if int(layer_head_dim) != exp_mla_hd:
+        raise MongrelKVCompatibilityError(
+            f"MKKV generic_mla layer {lid} head_dim={layer_head_dim} != "
+            f"model kv_lora_rank+qk_rope_head_dim ({kv_lora_rank}+{qk_rope_head_dim}={exp_mla_hd})"
+        )
+    declared_split = _parse_manifest_mla_split(manifest)
+    if layer_quant == KvQuantKind.MLA_INT4_G32_FWHT_B512:
+        if (
+            kv_lora_rank != _MLA_B512_ROT_DIM
+            or qk_rope_head_dim != (_MLA_B512_HEAD_DIM - _MLA_B512_ROT_DIM)
+        ):
+            raise MongrelKVCompatibilityError(
+                f"MKKV generic_mla layer {lid} quant mla_int4_g32_fwht_b512 requires exact "
+                f"(kv_lora_rank=512, qk_rope_head_dim=64), got ({kv_lora_rank}, {qk_rope_head_dim})"
+            )
+        if declared_split is not None and declared_split != (kv_lora_rank, qk_rope_head_dim):
+            raise MongrelKVCompatibilityError(
+                f"MKKV generic_mla layer {lid} manifest split {declared_split} != "
+                f"model (kv_lora_rank={kv_lora_rank}, qk_rope_head_dim={qk_rope_head_dim})"
+            )
+        return
+    if declared_split is None:
+        raise MongrelKVCompatibilityError(
+            f"MKKV generic_mla layer {lid} requires explicit manifest "
+            f"position_contract='engine_post_rope:mla_{kv_lora_rank}_{qk_rope_head_dim}' "
+            "to prevent cross-split (c_kv/k_pe) corruption"
+        )
+    if declared_split != (kv_lora_rank, qk_rope_head_dim):
+        raise MongrelKVCompatibilityError(
+            f"MKKV generic_mla layer {lid} manifest split {declared_split} != "
+            f"model (kv_lora_rank={kv_lora_rank}, qk_rope_head_dim={qk_rope_head_dim})"
+        )
 
 
 def _cast_checked_mx(arr_f32: np.ndarray, dtype: mx.Dtype) -> mx.array:
@@ -2523,9 +4006,24 @@ def validate_mongrelkv_model_compatibility(
     captured_origin = _extract_captured_token_origin(page_or_loaded)
 
     if isinstance(page, MongrelKVPage):
+        model_recurrents = [
+            i
+            for i in range(concrete_n)
+            if _classify_model_layer(model_layers[i]) in ("gdn", "mamba2")
+        ]
+        if model_recurrents:
+            raise MongrelKVCompatibilityError(
+                f"Stateless MKKV pages cannot hydrate hybrid recurrent model with "
+                f"GDN/Mamba2 layers {model_recurrents[:4]}; use MHSP or CHSP hybrid state pages"
+            )
+        is_mla = bool(getattr(page, "is_mla", False))
         if pos_offset > 0 and page.has_local_layers:
             raise MongrelKVCompatibilityError(
                 "Non-zero pos_offset is unsupported for MKKV scopes containing local SWA layers"
+            )
+        if is_mla and page.n_kv_heads != 1:
+            raise MongrelKVCompatibilityError(
+                f"MKKV generic_mla requires n_kv_heads=1, got {page.n_kv_heads}"
             )
         delta_pos = pos_offset - captured_origin
         seen_lids: set[int] = set()
@@ -2545,9 +4043,36 @@ def validate_mongrelkv_model_compatibility(
                 or not isinstance(page_or_loaded, LoadedMongrelKVPage)
             ):
                 _check_finite_numpy(layer.k, target_dtype=target_dtype)
-                _check_finite_numpy(layer.v, target_dtype=target_dtype)
+                if not is_mla and layer.v is not None:
+                    _check_finite_numpy(layer.v, target_dtype=target_dtype)
             kind = _classify_model_layer(model_layers[lid])
-            if kind in ("gdn", "mamba2", "other"):
+            if is_mla:
+                if kind != "mla_attention":
+                    raise MongrelKVCompatibilityError(
+                        f"MKKV generic_mla layer {lid} cannot hydrate into non-MLA layer kind {kind!r}"
+                    )
+                attn = getattr(model_layers[lid], "self_attn", None)
+                kv_lora_rank, qk_rope_head_dim = _get_mla_layer_dims(attn)
+                manifest_obj = (
+                    page_or_loaded.manifest
+                    if isinstance(page_or_loaded, LoadedMongrelKVPage)
+                    and isinstance(page_or_loaded.manifest, Mapping)
+                    else None
+                )
+                _validate_mla_layer_split(
+                    lid,
+                    kv_lora_rank=kv_lora_rank,
+                    qk_rope_head_dim=qk_rope_head_dim,
+                    layer_head_dim=int(layer.head_dim),
+                    layer_quant=layer.quant,
+                    manifest=manifest_obj,
+                )
+                page_globals.add(lid)
+                if delta_pos != 0 and qk_rope_head_dim > 0:
+                    _infer_layer_rope_params(model, lid, qk_rope_head_dim)
+                continue
+
+            if kind in ("gdn", "mamba2", "other", "mla_attention"):
                 raise MongrelKVCompatibilityError(
                     f"MKKV layer {lid} cannot hydrate into {kind} layer"
                 )
@@ -2568,6 +4093,18 @@ def validate_mongrelkv_model_compatibility(
             _check_layer_kv_geometry(model, lid, page.n_kv_heads, layer.head_dim)
             if delta_pos != 0:
                 _infer_layer_rope_params(model, lid, layer.head_dim)
+
+        if is_mla:
+            model_mlas = {
+                i
+                for i in range(concrete_n)
+                if _classify_model_layer(model_layers[i]) == "mla_attention"
+            }
+            if page_globals != model_mlas:
+                raise MongrelKVCompatibilityError(
+                    f"MKKV generic_mla layer set {sorted(page_globals)} does not cover all model MLA layers {sorted(model_mlas)}"
+                )
+            return
 
         model_globals = {
             i
@@ -2915,6 +4452,148 @@ def _load_mongrelkv_page_compat(
     )
 
 
+def _validate_composed_pages_compatibility(
+    loaded_pages: Sequence[Any],
+    *,
+    max_decoded_bytes: int | None = None,
+) -> int:
+    """Validate multi-page family, scope, geometry, provenance, and combined FP32 budget."""
+    if len(loaded_pages) > MAX_PAGES_PER_REQUEST:
+        raise MongrelKVValidationError(
+            f"Multi-page composition has {len(loaded_pages)} pages, exceeding "
+            f"MAX_PAGES_PER_REQUEST ({MAX_PAGES_PER_REQUEST})"
+        )
+    first_loaded = loaded_pages[0]
+    first_page = first_loaded.page
+    total_decoded = 0
+
+    if len(loaded_pages) > 1:
+        for idx, ld in enumerate(loaded_pages):
+            pg = ld.page
+            if not isinstance(pg, MongrelKVPage):
+                raise MongrelKVCompatibilityError(
+                    f"Multi-page composition is only supported for stateless MKKV attention pages "
+                    f"(generic_global, fa_*, generic_mla); page[{idx}] is recurrent hybrid "
+                    f"{type(pg).__name__} whose recurrent hidden states cannot be concatenated or RoPE-rebased"
+                )
+            if pg.has_local_layers:
+                raise MongrelKVCompatibilityError(
+                    f"Multi-page composition requires global-only MKKV pages (no local SWA layers); "
+                    f"page[{idx}] uses scope {pg.scope!r} containing local SWA layers"
+                )
+
+        first_is_mla = bool(getattr(first_page, "is_mla", False))
+        first_lids = first_page.layer_ids
+        first_n_kv = int(first_page.n_kv_heads)
+        first_hds = tuple(int(lv.head_dim) for lv in first_page.layers)
+        base_fps = [ld.base_fingerprint for ld in loaded_pages]
+        non_null_base_fps = [bf for bf in base_fps if bf is not None]
+        if non_null_base_fps and any(bf != non_null_base_fps[0] for bf in base_fps):
+            raise MongrelKVCompatibilityError(
+                "All pages in a multi-page composition must share identical base_fingerprint provenance"
+            )
+        folded_per_page: list[bool | None] = []
+        for ld in loaded_pages:
+            man = ld.manifest if isinstance(ld.manifest, Mapping) else None
+            bf_obj = man.get("base_fingerprint") if isinstance(man, Mapping) else None
+            fv = bf_obj.get("is_oscar_rv_folded") if isinstance(bf_obj, Mapping) else None
+            folded_per_page.append(fv if isinstance(fv, bool) else None)
+        non_null_folded = [fv for fv in folded_per_page if fv is not None]
+        if non_null_folded and any(fv != non_null_folded[0] for fv in folded_per_page):
+            raise MongrelKVCompatibilityError(
+                "All pages in a multi-page composition must agree on is_oscar_rv_folded"
+            )
+        zero_fp = "0" * 64
+        for mkey in ("model_fingerprint", "tokenizer_fingerprint", "adapter_fingerprint"):
+            per_page_vals: list[str | None] = []
+            for ld in loaded_pages:
+                man = ld.manifest if isinstance(ld.manifest, Mapping) else None
+                raw_v = man.get(mkey) if man is not None else None
+                norm_v = (
+                    raw_v.strip().lower()
+                    if isinstance(raw_v, str)
+                    and raw_v.strip()
+                    and raw_v.strip().lower() != zero_fp
+                    else None
+                )
+                per_page_vals.append(norm_v)
+            non_null_vals = [v for v in per_page_vals if v is not None]
+            if non_null_vals and any(v != non_null_vals[0] for v in per_page_vals):
+                raise MongrelKVCompatibilityError(
+                    f"All pages in a multi-page composition must share identical manifest.{mkey}"
+                )
+        sys_per_page = [ld.system_prompt_sha256 for ld in loaded_pages]
+        non_null_sys = [s for s in sys_per_page if s is not None]
+        if non_null_sys and any(s != non_null_sys[0] for s in sys_per_page):
+            raise MongrelKVCompatibilityError(
+                "All pages in a multi-page composition must share identical system_prompt_sha256"
+            )
+        scope_per_page: list[tuple[int, ...] | None] = []
+        for ld in loaded_pages:
+            man = ld.manifest if isinstance(ld.manifest, Mapping) else None
+            raw_ps = man.get("principal_scope") if man is not None else None
+            if (
+                isinstance(raw_ps, (list, tuple))
+                and len(raw_ps) > 0
+                and all(isinstance(x, int) and not isinstance(x, bool) for x in raw_ps)
+                and any(x != 0 for x in raw_ps)
+            ):
+                scope_per_page.append(tuple(int(x) for x in raw_ps))
+            else:
+                scope_per_page.append(None)
+        non_null_scopes = [ps for ps in scope_per_page if ps is not None]
+        if non_null_scopes and any(ps != non_null_scopes[0] for ps in scope_per_page):
+            raise MongrelKVCompatibilityError(
+                "All pages in a multi-page composition must share identical manifest.principal_scope"
+            )
+
+        for idx, ld in enumerate(loaded_pages):
+            pg = ld.page
+            if bool(getattr(pg, "is_mla", False)) != first_is_mla:
+                raise MongrelKVCompatibilityError(
+                    f"Multi-page composition cannot mix MLA and non-MLA pages (page[0]={first_page.scope!r}, page[{idx}]={pg.scope!r})"
+                )
+            if pg.layer_ids != first_lids:
+                raise MongrelKVCompatibilityError(
+                    f"Multi-page composition page[{idx}] layer_set {list(pg.layer_ids)} != page[0] {list(first_lids)}"
+                )
+            if int(pg.n_kv_heads) != first_n_kv:
+                raise MongrelKVCompatibilityError(
+                    f"Multi-page composition page[{idx}] n_kv_heads={pg.n_kv_heads} != page[0] {first_n_kv}"
+                )
+            if tuple(int(lv.head_dim) for lv in pg.layers) != first_hds:
+                raise MongrelKVCompatibilityError(
+                    f"Multi-page composition page[{idx}] head_dims mismatch page[0]"
+                )
+            total_decoded += _mkkv_page_decoded_fp32_bytes(pg)
+
+        eff_max_decoded = (
+            resolve_max_decoded_bytes(max_decoded_bytes)
+            if callable(resolve_max_decoded_bytes)
+            else 4 * 1024 * 1024 * 1024
+        )
+        if total_decoded > eff_max_decoded:
+            raise MongrelKVValidationError(
+                f"MongrelKV multi-page composition decoded FP32 size {total_decoded} exceeds "
+                f"{eff_max_decoded} bytes (set MONGRELKV_MAX_DECODED_BYTES to at least "
+                f"{total_decoded} or pass max_decoded_bytes={total_decoded} to override)"
+            )
+    elif isinstance(first_page, MongrelKVPage):
+        total_decoded = _mkkv_page_decoded_fp32_bytes(first_page)
+        eff_max_decoded = (
+            resolve_max_decoded_bytes(max_decoded_bytes)
+            if callable(resolve_max_decoded_bytes)
+            else 4 * 1024 * 1024 * 1024
+        )
+        if total_decoded > eff_max_decoded:
+            raise MongrelKVValidationError(
+                f"MongrelKV decoded FP32 size {total_decoded} exceeds {eff_max_decoded} bytes "
+                f"(set MONGRELKV_MAX_DECODED_BYTES to at least {total_decoded} or pass "
+                f"max_decoded_bytes={total_decoded} to override)"
+            )
+    return total_decoded
+
+
 def prepare_mongrelkv_injection(
     options: MongrelKVRequestOptions,
     *,
@@ -2929,8 +4608,9 @@ def prepare_mongrelkv_injection(
     hmac_key: bytes | str | None = None,
     current_unix_ts: int | None = None,
     page_cache: MongrelKVPageCache | None = None,
+    max_decoded_bytes: int | None = None,
 ) -> PreparedMongrelKVInjection:
-    """Load, cryptographically verify, and model-validate a MongrelKV request (fail-closed, zero CPU dequant)."""
+    """Load, cryptographically verify, and model-validate a single or multi-page MongrelKV request."""
     if not HAS_MONGRELKV:
         raise InvalidRequestError(
             "MongrelKV support requires the 'mongrelkv' package to be installed",
@@ -2947,85 +4627,428 @@ def prepare_mongrelkv_injection(
             field="enable_thinking",
         )
 
+    page_specs = options.resolved_page_specs()
+    if not page_specs or len(page_specs) > MAX_PAGES_PER_REQUEST:
+        raise InvalidRequestError(
+            f"MongrelKV request must specify between 1 and {MAX_PAGES_PER_REQUEST} pages",
+            field="mongrel_kv",
+        )
+
+    distinct_tenants = {s.tenant_id for s in page_specs if s.tenant_id is not None}
+    if len(distinct_tenants) > 1:
+        raise InvalidRequestError(
+            "All pages in a multi-page mongrel_kv composition must share the same tenant_id",
+            field="mongrel_kv",
+        )
+    eff_tenant_id = next(iter(distinct_tenants)) if distinct_tenants else options.tenant_id
+
     eff_cache = page_cache if page_cache is not None else get_default_mongrelkv_page_cache()
+    eff_ts_now = int(time.time()) if current_unix_ts is None else None
+    eff_max_decoded = (
+        resolve_max_decoded_bytes(max_decoded_bytes)
+        if callable(resolve_max_decoded_bytes)
+        else (max_decoded_bytes if max_decoded_bytes is not None else 4 * 1024 * 1024 * 1024)
+    )
+    meta_per_page_cap: int | None = max_decoded_bytes
+    if len(page_specs) > 1:
+        # Allow metadata-only (zero-alloc) parsing of each page up to the bounded
+        # decompression ratio of max_blob_bytes so _validate_composed_pages_compatibility
+        # can compute and report the exact full-composition minimum byte hint.
+        from mongrelkv import security as _mk_sec
+
+        resolve_blob = getattr(_mk_sec, "resolve_max_blob_bytes", None)
+        eff_max_blob = (
+            int(resolve_blob(None)) if callable(resolve_blob) else 512 * 1024 * 1024
+        )
+        hard_cap = int(getattr(_mk_sec, "_MAX_CONFIGURABLE_BYTE_LIMIT", 1 << 40))
+        meta_per_page_cap = min(max(int(eff_max_decoded), 16 * eff_max_blob), hard_cap)
     try:
-        summary, raw_blob, policy_digest = eff_cache.load_verified_summary(
-            options.page,
-            allowed_dir=allowed_dir,
-            tenant_id=options.tenant_id or "",
-            expected_crc32=options.expected_crc32,
-            expected_sha256=options.expected_sha256,
-            expected_system_prompt_sha256=options.expected_system_prompt_sha256,
-            expected_base_fingerprint=options.expected_base_fingerprint,
-            expected_tokenizer_fingerprint=options.expected_tokenizer_fingerprint,
-            expected_adapter_fingerprint=options.expected_adapter_fingerprint,
-            hmac_key=hmac_key,
-            strict_bolt_geometry=options.strict_bolt_geometry,
-            current_unix_ts=current_unix_ts,
-            enforce_manifest_validity_ts=(
-                int(time.time()) if current_unix_ts is None else None
-            ),
-        )
-        loaded = summary.to_loaded_page()
-        if is_completions and (
-            loaded.system_prompt_sha256 is not None
-            or options.expected_system_prompt_sha256 is not None
-        ):
-            raise InvalidRequestError(
-                "MongrelKV pages binding system_prompt_sha256 cannot be used on "
-                "/v1/completions; use /v1/chat/completions or /v1/messages",
-                field="mongrel_kv",
+        loaded_entries: list[tuple[MongrelKVPageSpec, _VerifiedPageSummary, Any, bytes | None, str]] = []
+        inline_raw_bytes = 0
+        eff_kv_dtype_str = str(_infer_model_dtype(model))
+        running_offset: int | None = None
+        for idx, spec in enumerate(page_specs):
+            if idx == 0:
+                est_pos_offset = 0 if spec.pos_offset is None else int(spec.pos_offset)
+            else:
+                est_pos_offset = (
+                    running_offset if spec.pos_offset is None else int(spec.pos_offset)
+                )
+            summary, raw_blob, policy_digest = eff_cache.load_verified_summary(
+                spec.page,
+                allowed_dir=allowed_dir,
+                tenant_id=eff_tenant_id or "",
+                expected_crc32=spec.expected_crc32,
+                expected_sha256=spec.expected_sha256,
+                expected_system_prompt_sha256=spec.expected_system_prompt_sha256,
+                expected_base_fingerprint=spec.expected_base_fingerprint,
+                expected_tokenizer_fingerprint=spec.expected_tokenizer_fingerprint,
+                expected_adapter_fingerprint=spec.expected_adapter_fingerprint,
+                hmac_key=hmac_key,
+                strict_bolt_geometry=bool(spec.strict_bolt_geometry),
+                current_unix_ts=current_unix_ts,
+                enforce_manifest_validity_ts=eff_ts_now,
+                max_decoded_bytes=meta_per_page_cap,
+                model_key=str(model_key),
+                kv_dtype=eff_kv_dtype_str,
+                pos_offset=est_pos_offset,
             )
-        if (
-            loaded.system_prompt_sha256 is not None
-            or options.expected_system_prompt_sha256 is not None
+            loaded = summary.to_loaded_page()
+            pg_meta = loaded.page
+            n_tok_meta = (
+                int(pg_meta.n_tokens)
+                if hasattr(pg_meta, "n_tokens")
+                else int(pg_meta.envelope.n_pos)
+            )
+            if est_pos_offset is not None:
+                running_offset = est_pos_offset + n_tok_meta
+            if is_completions and (
+                loaded.system_prompt_sha256 is not None
+                or spec.expected_system_prompt_sha256 is not None
+            ):
+                raise InvalidRequestError(
+                    "MongrelKV pages binding system_prompt_sha256 cannot be used on "
+                    "/v1/completions; use /v1/chat/completions or /v1/messages",
+                    field="mongrel_kv",
+                )
+            if (
+                loaded.system_prompt_sha256 is not None
+                or spec.expected_system_prompt_sha256 is not None
+            ):
+                verify_effective_system_prompt(loaded, effective_system_prompt)
+            verify_local_model_base_fingerprint(
+                loaded,
+                model_path,
+                expected_base_fingerprint=spec.expected_base_fingerprint,
+            )
+            if (
+                raw_blob is not None
+                and inline_raw_bytes + len(raw_blob) <= MAX_INLINE_PREPARED_RAW_BYTES
+            ):
+                inline_raw_bytes += len(raw_blob)
+                kept_raw: bytes | None = raw_blob
+            else:
+                kept_raw = None
+            loaded_entries.append((spec, summary, loaded, kept_raw, policy_digest))
+
+        _validate_composed_pages_compatibility(
+            [item[2] for item in loaded_entries],
+            max_decoded_bytes=max_decoded_bytes,
+        )
+
+        resolved_pages: list[PreparedMongrelKVPage] = []
+        prev_end: int | None = None
+        for idx, (spec, summary, loaded, raw_blob, policy_digest) in enumerate(
+            loaded_entries
         ):
-            verify_effective_system_prompt(loaded, effective_system_prompt)
-        verify_local_model_base_fingerprint(
-            loaded,
-            model_path,
-            expected_base_fingerprint=options.expected_base_fingerprint,
-        )
-        validate_mongrelkv_model_compatibility(
-            model,
-            loaded,
-            pos_offset=options.pos_offset,
-            num_prompt_tokens=num_prompt_tokens,
-        )
+            pg = loaded.page
+            n_tok = int(pg.n_tokens) if hasattr(pg, "n_tokens") else int(pg.envelope.n_pos)
+            if idx == 0:
+                target_offset = 0 if spec.pos_offset is None else int(spec.pos_offset)
+            else:
+                assert prev_end is not None
+                if spec.pos_offset is None:
+                    target_offset = prev_end
+                else:
+                    target_offset = int(spec.pos_offset)
+                    if target_offset < prev_end:
+                        raise MongrelKVCompatibilityError(
+                            f"Overlapping or non-monotonic pos_offset for pages[{idx}] "
+                            f"({spec.page!r}): got {target_offset}, minimum allowed is {prev_end}"
+                        )
+                    if target_offset > prev_end:
+                        raise MongrelKVCompatibilityError(
+                            f"Non-contiguous gapped pos_offset for pages[{idx}] "
+                            f"({spec.page!r}): got {target_offset}, expected exact contiguous "
+                            f"offset {prev_end} (MLX KVCache cannot represent position gaps; "
+                            "omit pos_offset to auto-chain sequentially)"
+                        )
+            validate_mongrelkv_model_compatibility(
+                model,
+                loaded,
+                pos_offset=target_offset,
+                num_prompt_tokens=(num_prompt_tokens if idx == 0 else None),
+            )
+            blob_loader = (
+                (
+                    lambda _p=spec.page, _s=summary, _d=allowed_dir, _c=eff_cache: _c.load_pinned_blob(
+                        _p, _s, allowed_dir=_d
+                    )
+                )
+                if raw_blob is None
+                else None
+            )
+            resolved_pages.append(
+                PreparedMongrelKVPage(
+                    loaded=loaded,
+                    pos_offset=target_offset,
+                    page_ref=spec.page,
+                    raw_blob=raw_blob,
+                    raw_blob_loader=blob_loader,
+                    policy_digest=policy_digest,
+                )
+            )
+            prev_end = target_offset + n_tok
+
+        first_page = resolved_pages[0]
+        if len(resolved_pages) == 1:
+            first_origin = _extract_captured_token_origin(first_page.loaded)
+            salt_page_sha = (
+                first_page.page_sha256
+                if first_origin == 0
+                else hashlib.sha256(
+                    f"{first_page.page_sha256}@orig:{first_origin}".encode("utf-8")
+                ).hexdigest()
+            )
+            eff_sys_sha = first_page.loaded.system_prompt_sha256
+            eff_base_fp = first_page.loaded.base_fingerprint
+        else:
+            comp_desc = "|".join(
+                f"{rp.page_sha256}@{rp.pos_offset}:{rp.n_tokens}:orig={_extract_captured_token_origin(rp.loaded)}"
+                for rp in resolved_pages
+            )
+            salt_page_sha = hashlib.sha256(comp_desc.encode("utf-8")).hexdigest()
+            eff_sys_sha = next(
+                (
+                    rp.loaded.system_prompt_sha256
+                    for rp in resolved_pages
+                    if rp.loaded.system_prompt_sha256 is not None
+                ),
+                None,
+            )
+            eff_base_fp = next(
+                (
+                    rp.loaded.base_fingerprint
+                    for rp in resolved_pages
+                    if rp.loaded.base_fingerprint is not None
+                ),
+                None,
+            )
+
         _, cache_salt = compute_mongrelkv_cache_key(
             model_key=model_key,
-            page_sha256=loaded.sha256,
-            pos_offset=options.pos_offset,
-            system_prompt_sha256=loaded.system_prompt_sha256,
-            base_fingerprint=loaded.base_fingerprint,
-            tenant_id=options.tenant_id,
+            page_sha256=salt_page_sha,
+            pos_offset=first_page.pos_offset,
+            system_prompt_sha256=eff_sys_sha,
+            base_fingerprint=eff_base_fp,
+            tenant_id=eff_tenant_id,
         )
-        pure_gqa = is_complete_pure_gqa_mongrelkv(model, loaded.page)
+        pure_gqa = all(
+            is_complete_pure_gqa_mongrelkv(model, rp.page) for rp in resolved_pages
+        )
     except MongrelKVError as exc:
         raise InvalidRequestError(str(exc), field="mongrel_kv") from exc
 
-    raw_blob_loader = (
-        (
-            lambda _p=options.page, _s=summary, _d=allowed_dir, _c=eff_cache: _c.load_pinned_blob(
-                _p, _s, allowed_dir=_d
-            )
-        )
-        if raw_blob is None
-        else None
-    )
     return PreparedMongrelKVInjection(
-        loaded=loaded,
-        pos_offset=options.pos_offset,
+        loaded=first_page.loaded,
+        pos_offset=first_page.pos_offset,
         cache_salt=cache_salt,
-        page_ref=options.page,
-        tenant_id=options.tenant_id,
+        page_ref=(
+            first_page.page_ref
+            if len(resolved_pages) == 1
+            else ",".join(rp.page_ref for rp in resolved_pages)
+        ),
+        tenant_id=eff_tenant_id,
         is_pure_gqa=pure_gqa,
-        raw_blob=raw_blob,
-        raw_blob_loader=raw_blob_loader,
-        policy_digest=policy_digest,
+        raw_blob=first_page.raw_blob,
+        raw_blob_loader=first_page.raw_blob_loader,
+        policy_digest=first_page.policy_digest,
         model_key=model_key,
         page_cache=eff_cache,
+        pages=tuple(resolved_pages),
+        max_decoded_bytes=max_decoded_bytes,
     )
+
+
+def _stage_one_mkkv_page_mlx(
+    model: Any,
+    prompt_cache: list[Any],
+    page: Any,
+    *,
+    delta_pos: int,
+    kv_dtype: mx.Dtype,
+    manifest: Mapping[str, Any] | None = None,
+    hydrated_entry: _HydratedMlxPage | None = None,
+) -> tuple[list[tuple[int, mx.array, mx.array]], _HydratedMlxPage | None]:
+    """Stage full-page MLX `(lid, k_or_ckv, v_or_kpe)` tensors with GPU dequant, FWHT, MLA, and RoPE."""
+    if hydrated_entry is not None and hydrated_entry.mkkv_layers:
+        out_layers: list[tuple[int, mx.array, mx.array]] = []
+        for lid, k_full, v_full in hydrated_entry.mkkv_layers:
+            entry = prompt_cache[lid]
+            target_k_dtype = entry.keys.dtype if entry.keys is not None else kv_dtype
+            target_v_dtype = entry.values.dtype if entry.values is not None else kv_dtype
+            k_use = k_full.astype(target_k_dtype) if k_full.dtype != target_k_dtype else k_full
+            v_use = v_full.astype(target_v_dtype) if v_full.dtype != target_v_dtype else v_full
+            out_layers.append((lid, k_use, v_use))
+        return out_layers, None
+
+    is_mla = bool(getattr(page, "is_mla", False))
+    model_layers = _get_model_layers(model) if is_mla else None
+    if is_mla and page.n_kv_heads != 1:
+        raise MongrelKVCompatibilityError(
+            f"MKKV generic_mla requires n_kv_heads=1, got {page.n_kv_heads}"
+        )
+
+    full_layers: list[tuple[int, mx.array, mx.array]] = []
+    staged_arrays: list[mx.array] = []
+    ok_flags: list[mx.array] = []
+
+    for layer in page.layers:
+        lid = layer.layer_id
+        entry = prompt_cache[lid]
+        target_k_dtype = entry.keys.dtype if entry.keys is not None else kv_dtype
+        target_v_dtype = entry.values.dtype if entry.values is not None else kv_dtype
+        shape = (page.n_tokens, page.n_kv_heads, layer.head_dim)
+        is_fwht = bool(getattr(layer.quant, "is_fwht", False))
+
+        if is_mla:
+            assert model_layers is not None
+            kv_lora_rank, qk_rope_head_dim = _get_mla_layer_dims(
+                getattr(model_layers[lid], "self_attn", None)
+            )
+            _validate_mla_layer_split(
+                lid,
+                kv_lora_rank=kv_lora_rank,
+                qk_rope_head_dim=qk_rope_head_dim,
+                layer_head_dim=int(layer.head_dim),
+                layer_quant=layer.quant,
+                manifest=manifest,
+            )
+            has_raw_k = not is_fwht and getattr(layer, "k_data", None) is not None
+            if delta_pos == 0 and has_raw_k:
+                k_full_mx, k_ok = _stage_mkkv_tensor_wire_mx(
+                    layer.k_data,
+                    layer.k_scales_f16,
+                    layer.quant,
+                    shape,
+                    target_k_dtype,
+                )
+                ok_flags.append(k_ok)
+                c_kv_mx = k_full_mx[..., :kv_lora_rank]
+                if qk_rope_head_dim > 0:
+                    k_pe_mx = k_full_mx[..., kv_lora_rank:]
+                    if k_pe_mx.dtype != target_v_dtype:
+                        k_pe_mx = k_pe_mx.astype(target_v_dtype)
+                else:
+                    k_pe_mx = mx.zeros((1, 1, page.n_tokens, 0), dtype=target_v_dtype)
+            else:
+                k_src = (
+                    layer.k
+                    if layer.k is not None
+                    else layer.dequantize(
+                        page.n_tokens, page.n_kv_heads, scope=page.scope
+                    )[0]
+                )
+                c_kv_np = np.ascontiguousarray(k_src[..., :kv_lora_rank])
+                c_kv_mx = _stage_kv_thd_mx(c_kv_np, target_k_dtype)
+                if qk_rope_head_dim > 0:
+                    k_pe_np = np.ascontiguousarray(k_src[..., kv_lora_rank:])
+                    if delta_pos != 0:
+                        rope_dim, rope_base, rope_type, factor = (
+                            _infer_layer_rope_params(model, lid, qk_rope_head_dim)
+                        )
+                        k_pe_np = rebase_partial_rope_keys(
+                            k_pe_np,
+                            delta_pos=delta_pos,
+                            rope_dim=rope_dim,
+                            rope_base=rope_base,
+                            rope_type=rope_type,
+                            factor=factor,
+                        )
+                    k_pe_mx = _stage_kv_thd_mx(k_pe_np, target_v_dtype)
+                else:
+                    k_pe_mx = mx.zeros((1, 1, page.n_tokens, 0), dtype=target_v_dtype)
+            full_layers.append((lid, c_kv_mx, k_pe_mx))
+            staged_arrays.append(c_kv_mx)
+            if qk_rope_head_dim > 0:
+                staged_arrays.append(k_pe_mx)
+            continue
+
+        has_raw = (
+            not is_fwht
+            and getattr(layer, "k_data", None) is not None
+            and getattr(layer, "v_data", None) is not None
+        )
+        deq_pair: tuple[np.ndarray, np.ndarray | None] | None = None
+        if delta_pos != 0:
+            if not layer.is_global:
+                raise MongrelKVCompatibilityError(
+                    f"MKKV layer {lid} is marked non-global; non-zero RoPE delta "
+                    f"({delta_pos}) is unsupported"
+                )
+            rope_dim, rope_base, rope_type, factor = _infer_layer_rope_params(
+                model, lid, layer.head_dim
+            )
+            if layer.k is not None:
+                k_src = layer.k
+            else:
+                deq_pair = layer.dequantize(
+                    page.n_tokens, page.n_kv_heads, scope=page.scope
+                )
+                k_src = deq_pair[0]
+            k_thd = rebase_partial_rope_keys(
+                k_src,
+                delta_pos=delta_pos,
+                rope_dim=rope_dim,
+                rope_base=rope_base,
+                rope_type=rope_type,
+                factor=factor,
+            )
+            k_full = _stage_kv_thd_mx(k_thd, target_k_dtype)
+        elif has_raw:
+            k_full, k_ok = _stage_mkkv_tensor_wire_mx(
+                layer.k_data,
+                layer.k_scales_f16,
+                layer.quant,
+                shape,
+                target_k_dtype,
+            )
+            ok_flags.append(k_ok)
+        else:
+            if layer.k is not None:
+                k_src = layer.k
+            else:
+                deq_pair = layer.dequantize(
+                    page.n_tokens, page.n_kv_heads, scope=page.scope
+                )
+                k_src = deq_pair[0]
+            k_full = _stage_kv_thd_mx(k_src, target_k_dtype)
+
+        if has_raw:
+            v_full, v_ok = _stage_mkkv_tensor_wire_mx(
+                layer.v_data,
+                layer.v_scales_f16,
+                layer.quant,
+                shape,
+                target_v_dtype,
+            )
+            ok_flags.append(v_ok)
+        else:
+            if layer.v is not None:
+                v_src = layer.v
+            else:
+                if deq_pair is None:
+                    deq_pair = layer.dequantize(
+                        page.n_tokens, page.n_kv_heads, scope=page.scope
+                    )
+                if deq_pair[1] is None:
+                    raise MongrelKVValidationError(
+                        f"MKKV layer {lid} is missing V tensor"
+                    )
+                v_src = deq_pair[1]
+            v_full = _stage_kv_thd_mx(v_src, target_v_dtype)
+
+        full_layers.append((lid, k_full, v_full))
+        staged_arrays.extend((k_full, v_full))
+
+    _eval_and_assert_all_finite_mx(staged_arrays, extra_ok=ok_flags, label="MKKV")
+    new_hydrated = _HydratedMlxPage(
+        format_tag=f"mkkv_v{page.version}",
+        n_tokens=page.n_tokens,
+        mkkv_layers=tuple(full_layers),
+        nbytes=_estimate_hydrated_bytes(staged_arrays),
+    )
+    return full_layers, new_hydrated
 
 
 def _hydrate_mkkv(
@@ -3036,12 +5059,14 @@ def _hydrate_mkkv(
     pos_offset: int,
     captured_token_origin: int,
     kv_dtype: mx.Dtype,
+    manifest: Mapping[str, Any] | None = None,
     hydrated_entry: _HydratedMlxPage | None = None,
 ) -> tuple[MongrelKVHydrationSummary, _HydratedMlxPage | None]:
     # Phase 1: validate existing cache state and check for pure-GQA partial/full overlap (I4).
     delta_pos = pos_offset - captured_token_origin
     is_pure_gqa = (
         not page.has_local_layers
+        and not getattr(page, "is_mla", False)
         and all(
             _is_plain_kv_cache(prompt_cache[layer.layer_id])
             for layer in page.layers
@@ -3105,114 +5130,22 @@ def _hydrate_mkkv(
             f"(page n_tokens={page.n_tokens}, pure_gqa={is_pure_gqa})"
         )
 
+    full_layers, new_hydrated_entry = _stage_one_mkkv_page_mlx(
+        model,
+        prompt_cache,
+        page,
+        delta_pos=delta_pos,
+        kv_dtype=kv_dtype,
+        manifest=manifest,
+        hydrated_entry=hydrated_entry,
+    )
     staged: list[tuple[int, mx.array, mx.array]] = []
     populated_set: set[int] = set()
-    new_hydrated_entry: _HydratedMlxPage | None = None
-
-    if hydrated_entry is not None and hydrated_entry.mkkv_layers:
-        for lid, k_full, v_full in hydrated_entry.mkkv_layers:
-            entry = prompt_cache[lid]
-            target_k_dtype = entry.keys.dtype if entry.keys is not None else kv_dtype
-            target_v_dtype = entry.values.dtype if entry.values is not None else kv_dtype
-            k_slice = (
-                k_full[:, :, source_token_start:, :]
-                if source_token_start > 0
-                else k_full
-            )
-            v_slice = (
-                v_full[:, :, source_token_start:, :]
-                if source_token_start > 0
-                else v_full
-            )
-            if k_slice.dtype != target_k_dtype:
-                k_slice = k_slice.astype(target_k_dtype)
-            if v_slice.dtype != target_v_dtype:
-                v_slice = v_slice.astype(target_v_dtype)
-            staged.append((lid, k_slice, v_slice))
-            populated_set.add(lid)
-    else:
-        full_layers_for_cache: list[tuple[int, mx.array, mx.array]] = []
-        staged_arrays: list[mx.array] = []
-        ok_flags: list[mx.array] = []
-        for layer in page.layers:
-            lid = layer.layer_id
-            entry = prompt_cache[lid]
-            target_k_dtype = entry.keys.dtype if entry.keys is not None else kv_dtype
-            target_v_dtype = entry.values.dtype if entry.values is not None else kv_dtype
-            shape = (page.n_tokens, page.n_kv_heads, layer.head_dim)
-            has_raw = getattr(layer, "k_data", None) is not None and getattr(
-                layer, "v_data", None
-            ) is not None
-
-            if delta_pos != 0:
-                if not layer.is_global:
-                    raise MongrelKVCompatibilityError(
-                        f"MKKV layer {lid} is marked non-global; non-zero RoPE delta "
-                        f"({delta_pos}) is unsupported"
-                    )
-                rope_dim, rope_base, rope_type, factor = _infer_layer_rope_params(
-                    model, lid, layer.head_dim
-                )
-                k_src = (
-                    layer.k
-                    if layer.k is not None
-                    else layer.dequantize(page.n_tokens, page.n_kv_heads)[0]
-                )
-                k_thd = rebase_partial_rope_keys(
-                    k_src,
-                    delta_pos=delta_pos,
-                    rope_dim=rope_dim,
-                    rope_base=rope_base,
-                    rope_type=rope_type,
-                    factor=factor,
-                )
-                k_full = _stage_kv_thd_mx(k_thd, target_k_dtype)
-            elif has_raw:
-                k_full, k_ok = _stage_mkkv_tensor_wire_mx(
-                    layer.k_data,
-                    layer.k_scales_f16,
-                    layer.quant,
-                    shape,
-                    target_k_dtype,
-                )
-                ok_flags.append(k_ok)
-            else:
-                k_full = _stage_kv_thd_mx(layer.k, target_k_dtype)
-
-            if has_raw:
-                v_full, v_ok = _stage_mkkv_tensor_wire_mx(
-                    layer.v_data,
-                    layer.v_scales_f16,
-                    layer.quant,
-                    shape,
-                    target_v_dtype,
-                )
-                ok_flags.append(v_ok)
-            else:
-                v_full = _stage_kv_thd_mx(layer.v, target_v_dtype)
-
-            full_layers_for_cache.append((lid, k_full, v_full))
-            staged_arrays.extend((k_full, v_full))
-            k_use = (
-                k_full[:, :, source_token_start:, :]
-                if source_token_start > 0
-                else k_full
-            )
-            v_use = (
-                v_full[:, :, source_token_start:, :]
-                if source_token_start > 0
-                else v_full
-            )
-            staged.append((lid, k_use, v_use))
-            populated_set.add(lid)
-
-        _eval_and_assert_all_finite_mx(staged_arrays, extra_ok=ok_flags, label="MKKV")
-        new_hydrated_entry = _HydratedMlxPage(
-            format_tag=f"mkkv_v{page.version}",
-            n_tokens=page.n_tokens,
-            mkkv_layers=tuple(full_layers_for_cache),
-            nbytes=_estimate_hydrated_bytes(staged_arrays),
-        )
+    for lid, k_full, v_full in full_layers:
+        k_use = k_full[:, :, source_token_start:, :] if source_token_start > 0 else k_full
+        v_use = v_full[:, :, source_token_start:, :] if source_token_start > 0 else v_full
+        staged.append((lid, k_use, v_use))
+        populated_set.add(lid)
 
     untouched_swa: list[int] = []
     expired_swa: list[int] = []
@@ -3282,6 +5215,280 @@ def _hydrate_mkkv(
             },
         ),
         new_hydrated_entry,
+    )
+
+
+def _materialize_wire_page_entry(
+    entry: PreparedMongrelKVPage, *, max_decoded_bytes: int | None = None
+) -> Any:
+    """Parse lightweight wire views for a single PreparedMongrelKVPage if metadata-only."""
+    page = entry.page
+    if isinstance(page, MongrelKVPage):
+        if getattr(page, "has_decoded_tensors", True) or (
+            page.layers and getattr(page.layers[0], "k_data", None) is not None
+        ):
+            return page
+    elif isinstance(page, (Qwen4StatePage, CascadeStatePage)):
+        if getattr(page, "tensors_decoded", True):
+            return page
+    raw_blob = entry.raw_blob
+    if raw_blob is None and entry.raw_blob_loader is not None:
+        raw_blob = entry.raw_blob_loader()
+    if raw_blob is None:
+        raise MongrelKVCompatibilityError(
+            "Metadata-only MongrelKV page cannot be hydrated without raw wire bytes"
+        )
+    if isinstance(page, MongrelKVPage):
+        return parse_mongrelkv_page(
+            raw_blob,
+            strict_bolt_geometry=False,
+            decode_tensors=False,
+            validate_numeric=False,
+            max_decoded_bytes=max_decoded_bytes,
+        )
+    return parse_mongrelkv_page(
+        raw_blob,
+        decode_tensors=True,
+        decode_recurrent_states=False,
+        validate_numeric=False,
+        max_decoded_bytes=max_decoded_bytes,
+    )
+
+
+def _hydrate_mkkv_multi(
+    model: Any,
+    prompt_cache: list[Any],
+    prepared: PreparedMongrelKVInjection,
+    *,
+    kv_dtype: mx.Dtype,
+    eff_cache: MongrelKVPageCache | None = None,
+) -> tuple[MongrelKVHydrationSummary, int]:
+    """Hydrate and concatenate multiple global MKKV pages along the sequence axis (fail closed)."""
+    resolved_pages = prepared.resolved_pages
+    _validate_composed_pages_compatibility(
+        [rp.loaded for rp in resolved_pages],
+        max_decoded_bytes=prepared.max_decoded_bytes,
+    )
+
+    first_page = resolved_pages[0].page
+    first_pos_offset = int(resolved_pages[0].pos_offset)
+    prev_end = first_pos_offset + int(first_page.n_tokens)
+    for idx in range(1, len(resolved_pages)):
+        rp = resolved_pages[idx]
+        if int(rp.pos_offset) < prev_end:
+            raise MongrelKVCompatibilityError(
+                f"Overlapping or non-monotonic pos_offset for pages[{idx}]: "
+                f"{rp.pos_offset} < {prev_end}"
+            )
+        if int(rp.pos_offset) > prev_end:
+            raise MongrelKVCompatibilityError(
+                f"Non-contiguous gapped pos_offset for pages[{idx}]: "
+                f"got {rp.pos_offset}, expected exact contiguous offset {prev_end}"
+            )
+        prev_end = int(rp.pos_offset) + int(rp.page.n_tokens)
+
+    total_page_tokens = sum(int(rp.page.n_tokens) for rp in resolved_pages)
+    target_lids = tuple(layer.layer_id for layer in first_page.layers)
+    is_pure_gqa = (
+        not first_page.has_local_layers
+        and not getattr(first_page, "is_mla", False)
+        and all(_is_plain_kv_cache(prompt_cache[lid]) for lid in target_lids)
+    )
+    existing_offsets = {int(prompt_cache[lid].offset) for lid in target_lids}
+    if len(existing_offsets) != 1:
+        raise MongrelKVCompatibilityError(
+            f"Inconsistent pre-hydration KVCache offsets across layers: {sorted(existing_offsets)}"
+        )
+    existing_offset = next(iter(existing_offsets))
+    source_token_start = 0
+    partial_overlap = False
+    if existing_offset == first_pos_offset:
+        if first_pos_offset > 0:
+            for lid in target_lids:
+                entry = prompt_cache[lid]
+                if entry.keys is None or entry.values is None:
+                    raise MongrelKVCompatibilityError(
+                        f"Layer {lid} requires prefilled system prefix at offset {first_pos_offset}"
+                    )
+        else:
+            for lid in target_lids:
+                entry = prompt_cache[lid]
+                if entry.keys is not None or entry.values is not None:
+                    raise MongrelKVCompatibilityError(
+                        f"Layer {lid} must be empty before pos_offset=0 hydration"
+                    )
+    elif is_pure_gqa and existing_offset >= first_pos_offset + total_page_tokens:
+        return (
+            MongrelKVHydrationSummary(
+                format="mkkv_composed",
+                n_tokens=0,
+                pos_offset=first_pos_offset,
+                populated_layers=target_lids,
+                untouched_swa_layers=(),
+                extra_metadata={
+                    "scope": first_page.scope,
+                    "page_count": len(resolved_pages),
+                    "page_offsets": [int(rp.pos_offset) for rp in resolved_pages],
+                    "page_tokens": [int(rp.page.n_tokens) for rp in resolved_pages],
+                    "already_covered": True,
+                    "partial_overlap": False,
+                    "source_token_start": total_page_tokens,
+                },
+            ),
+            existing_offset,
+        )
+    elif is_pure_gqa and first_pos_offset < existing_offset < first_pos_offset + total_page_tokens:
+        for lid in target_lids:
+            entry = prompt_cache[lid]
+            if entry.keys is None or entry.values is None:
+                raise MongrelKVCompatibilityError(
+                    f"Layer {lid} has offset={existing_offset} with empty K/V buffers"
+                )
+        source_token_start = existing_offset - first_pos_offset
+        partial_overlap = True
+    else:
+        raise MongrelKVCompatibilityError(
+            f"Layer offset {existing_offset} incompatible with pos_offset={first_pos_offset} "
+            f"(total composed tokens={total_page_tokens}, pure_gqa={is_pure_gqa})"
+        )
+
+    per_layer_k: dict[int, list[mx.array]] = {lid: [] for lid in target_lids}
+    per_layer_v: dict[int, list[mx.array]] = {lid: [] for lid in target_lids}
+    deltas: list[int] = []
+    for rp in resolved_pages:
+        origin = _extract_captured_token_origin(rp.loaded)
+        delta_pos = int(rp.pos_offset) - origin
+        deltas.append(delta_pos)
+        hyd_key: Any = None
+        hydrated_entry: _HydratedMlxPage | None = None
+        if eff_cache is not None and rp.policy_digest:
+            hyd_key = (
+                prepared.tenant_id or "",
+                rp.policy_digest,
+                str(prepared.model_key),
+                rp.page_sha256,
+                str(kv_dtype),
+                int(delta_pos),
+            )
+            hydrated_entry = eff_cache.get_hydrated(hyd_key)
+        work_page = (
+            rp.page
+            if hydrated_entry is not None
+            else _materialize_wire_page_entry(
+                rp, max_decoded_bytes=prepared.max_decoded_bytes
+            )
+        )
+        rp_manifest = (
+            rp.loaded.manifest
+            if isinstance(getattr(rp.loaded, "manifest", None), Mapping)
+            else None
+        )
+        page_layers, new_entry = _stage_one_mkkv_page_mlx(
+            model,
+            prompt_cache,
+            work_page,
+            delta_pos=delta_pos,
+            kv_dtype=kv_dtype,
+            manifest=rp_manifest,
+            hydrated_entry=hydrated_entry,
+        )
+        if eff_cache is not None and hyd_key is not None and new_entry is not None:
+            eff_cache.put_hydrated(hyd_key, new_entry)
+        for lid, k_mx, v_mx in page_layers:
+            per_layer_k[lid].append(k_mx)
+            per_layer_v[lid].append(v_mx)
+
+    staged: list[tuple[int, mx.array, mx.array]] = []
+    concat_arrays: list[mx.array] = []
+    populated_set = set(target_lids)
+    for lid in target_lids:
+        k_cat = mx.concatenate(per_layer_k[lid], axis=2)
+        v_cat = mx.concatenate(per_layer_v[lid], axis=2)
+        per_layer_k[lid].clear()
+        per_layer_v[lid].clear()
+        if source_token_start > 0:
+            k_cat = k_cat[:, :, source_token_start:, :]
+            v_cat = v_cat[:, :, source_token_start:, :]
+        staged.append((lid, k_cat, v_cat))
+        concat_arrays.extend((k_cat, v_cat))
+    if concat_arrays:
+        mx.eval(*concat_arrays)
+
+    untouched_swa: list[int] = []
+    expired_swa: list[int] = []
+    for idx, entry in enumerate(prompt_cache):
+        if idx in populated_set:
+            continue
+        if _is_rotating_kv_cache(entry):
+            if first_pos_offset == 0 and (
+                entry.offset != 0 or entry.keys is not None or entry.values is not None
+            ):
+                raise MongrelKVCompatibilityError(
+                    f"SWA RotatingKVCache layer {idx} must remain clean/empty on pos_offset=0"
+                )
+            max_size = getattr(entry, "max_size", None)
+            if (
+                first_pos_offset > 0
+                and max_size is not None
+                and total_page_tokens >= int(max_size)
+            ):
+                expired_swa.append(idx)
+            untouched_swa.append(idx)
+
+    saved_kv = [
+        (
+            prompt_cache[lid],
+            prompt_cache[lid].keys,
+            prompt_cache[lid].values,
+            prompt_cache[lid].offset,
+            getattr(prompt_cache[lid], "_idx", None),
+        )
+        for lid, _, _ in staged
+    ]
+    saved_swa = [
+        (
+            prompt_cache[lid],
+            prompt_cache[lid].keys,
+            prompt_cache[lid].values,
+            prompt_cache[lid].offset,
+            getattr(prompt_cache[lid], "_idx", None),
+        )
+        for lid in expired_swa
+    ]
+    try:
+        for lid, k_mx, v_mx in staged:
+            prompt_cache[lid].update_and_fetch(k_mx, v_mx)
+        for lid in expired_swa:
+            prompt_cache[lid].keys = None
+            prompt_cache[lid].values = None
+            prompt_cache[lid].offset = 0
+            if hasattr(prompt_cache[lid], "_idx"):
+                prompt_cache[lid]._idx = 0
+    except Exception:
+        _rollback_kv_entries(saved_kv + saved_swa)
+        raise
+
+    injected_tokens = total_page_tokens - source_token_start
+    cached_tokens = max(existing_offset, first_pos_offset + total_page_tokens)
+    return (
+        MongrelKVHydrationSummary(
+            format="mkkv_composed",
+            n_tokens=injected_tokens,
+            pos_offset=first_pos_offset,
+            populated_layers=target_lids,
+            untouched_swa_layers=tuple(untouched_swa),
+            extra_metadata={
+                "scope": first_page.scope,
+                "page_count": len(resolved_pages),
+                "page_offsets": [int(rp.pos_offset) for rp in resolved_pages],
+                "page_tokens": [int(rp.page.n_tokens) for rp in resolved_pages],
+                "page_deltas": deltas,
+                "contiguous": True,
+                "partial_overlap": partial_overlap,
+                "source_token_start": source_token_start,
+            },
+        ),
+        cached_tokens,
     )
 
 
@@ -3684,12 +5891,14 @@ def _materialize_wire_page(prepared: PreparedMongrelKVInjection) -> Any:
             strict_bolt_geometry=False,
             decode_tensors=False,
             validate_numeric=False,
+            max_decoded_bytes=prepared.max_decoded_bytes,
         )
     return parse_mongrelkv_page(
         raw_blob,
         decode_tensors=True,
         decode_recurrent_states=False,
         validate_numeric=False,
+        max_decoded_bytes=prepared.max_decoded_bytes,
     )
 
 
@@ -3769,6 +5978,17 @@ def hydrate_omlx_prompt_cache(
         remaining_tokens = tokens
 
     eff_cache = page_cache if page_cache is not None else prepared.page_cache
+
+    if prepared.is_multi_page:
+        summary, cached_tokens = _hydrate_mkkv_multi(
+            model,
+            prompt_cache,
+            prepared,
+            kv_dtype=kv_dtype,
+            eff_cache=eff_cache,
+        )
+        return prompt_cache, remaining_tokens, cached_tokens, summary
+
     delta_pos = (pos_offset - captured_origin) if isinstance(page, MongrelKVPage) else 0
     hyd_key: Any = None
     hydrated_entry: _HydratedMlxPage | None = None
@@ -3786,6 +6006,11 @@ def hydrate_omlx_prompt_cache(
     work_page = page if hydrated_entry is not None else _materialize_wire_page(prepared)
 
     if isinstance(work_page, MongrelKVPage):
+        single_manifest = (
+            prepared.loaded.manifest
+            if isinstance(getattr(prepared.loaded, "manifest", None), Mapping)
+            else None
+        )
         summary, new_entry = _hydrate_mkkv(
             model,
             prompt_cache,
@@ -3793,6 +6018,7 @@ def hydrate_omlx_prompt_cache(
             pos_offset=pos_offset,
             captured_token_origin=captured_origin,
             kv_dtype=kv_dtype,
+            manifest=single_manifest,
             hydrated_entry=hydrated_entry,
         )
         cached_tokens = max(existing_prefix_offset, pos_offset + work_page.n_tokens)
@@ -3879,6 +6105,8 @@ def extract_omlx_mkkv_page(
     quant: Any = None,
     last_layer_q8: bool = True,
     strict_bolt_geometry: bool = False,
+    max_blob_bytes: int | None = None,
+    max_decoded_bytes: int | None = None,
 ) -> bytes:
     """Extract a populated MLX prompt cache into canonical `.mkkv` v1/v2 wire bytes."""
     if not HAS_MONGRELKV:
@@ -3889,13 +6117,28 @@ def extract_omlx_mkkv_page(
             f"Model arch {caps.arch_family!r} does not support MKKV extraction"
         )
     eff_scope = scope or caps.supported_mkkv_scopes[0]
-    if eff_scope == GENERIC_GLOBAL_SCOPE:
+    is_mla = eff_scope == GENERIC_MLA_SCOPE
+    if is_mla:
+        target_lids = caps.mla_layers
+        if not (1 <= len(target_lids) <= MAX_GENERIC_GLOBAL_LAYERS):
+            raise MongrelKVCompatibilityError(
+                f"Model MLA layer count {len(target_lids)} invalid for generic_mla"
+            )
+    elif eff_scope == GENERIC_GLOBAL_SCOPE:
+        if caps.mla_layers:
+            raise MongrelKVCompatibilityError(
+                "MLA models must extract with scope='generic_mla', not 'generic_global'"
+            )
         target_lids = caps.global_layers
         if not (1 <= len(target_lids) <= MAX_GENERIC_GLOBAL_LAYERS):
             raise MongrelKVCompatibilityError(
                 f"Model global layer count {len(target_lids)} invalid for generic_global"
             )
     elif eff_scope in SCOPE_LAYERS:
+        if caps.mla_layers:
+            raise MongrelKVCompatibilityError(
+                f"MLA models must extract with scope='generic_mla', not {eff_scope!r}"
+            )
         target_lids = SCOPE_LAYERS[eff_scope]
     else:
         raise MongrelKVCompatibilityError(f"Unknown MKKV scope {eff_scope!r}")
@@ -3903,47 +6146,125 @@ def extract_omlx_mkkv_page(
         quant if isinstance(quant, KvQuantKind) else KvQuantKind.from_str(str(quant))
     )
 
-    staged_pairs: list[tuple[int, mx.array, mx.array]] = []
-    eval_list: list[mx.array] = []
-    for lid in target_lids:
-        if lid >= len(prompt_cache):
-            raise MongrelKVCompatibilityError(
-                f"Scope {eff_scope!r} layer {lid} out of range for cache length {len(prompt_cache)}"
+    if is_mla:
+        model_layers = _get_model_layers(model)
+        staged_mla: list[tuple[int, mx.array, mx.array | None, int, int]] = []
+        eval_list: list[mx.array] = []
+        for lid in target_lids:
+            if lid >= len(prompt_cache):
+                raise MongrelKVCompatibilityError(
+                    f"Scope {eff_scope!r} layer {lid} out of range for cache length {len(prompt_cache)}"
+                )
+            entry = prompt_cache[lid]
+            if not _is_plain_kv_cache(entry):
+                raise MongrelKVCompatibilityError(
+                    f"MLA layer {lid} expected KVCache for extraction, got {type(entry).__name__}"
+                )
+            if entry.keys is None or entry.offset <= 0:
+                raise MongrelKVCompatibilityError(
+                    f"MLA layer {lid} KVCache is empty (offset={entry.offset})"
+                )
+            kv_lora_rank, qk_rope_head_dim = _get_mla_layer_dims(
+                getattr(model_layers[lid], "self_attn", None)
             )
-        k_s, v_s = _stage_kv_entry_f32(prompt_cache[lid], lid)
-        staged_pairs.append((lid, k_s, v_s))
-        eval_list.extend((k_s, v_s))
-    if eval_list:
-        mx.eval(*eval_list)
+            if eff_quant == KvQuantKind.MLA_INT4_G32_FWHT_B512 and (
+                kv_lora_rank != _MLA_B512_ROT_DIM
+                or qk_rope_head_dim != (_MLA_B512_HEAD_DIM - _MLA_B512_ROT_DIM)
+            ):
+                raise MongrelKVCompatibilityError(
+                    f"MLA layer {lid} quant mla_int4_g32_fwht_b512 requires exact "
+                    f"(kv_lora_rank=512, qk_rope_head_dim=64), got ({kv_lora_rank}, {qk_rope_head_dim})"
+                )
+            n_tok = int(entry.offset)
+            c_kv_sl = entry.keys[:, :, :n_tok, :].astype(mx.float32)
+            eval_list.append(c_kv_sl)
+            k_pe_sl: mx.array | None = None
+            if qk_rope_head_dim > 0:
+                if entry.values is None:
+                    raise MongrelKVCompatibilityError(
+                        f"MLA layer {lid} KVCache values (k_pe) is empty"
+                    )
+                k_pe_sl = entry.values[:, :, :n_tok, :].astype(mx.float32)
+                eval_list.append(k_pe_sl)
+            staged_mla.append((lid, c_kv_sl, k_pe_sl, kv_lora_rank, qk_rope_head_dim))
+        if eval_list:
+            mx.eval(*eval_list)
 
-    layers_kv: dict[int, tuple[np.ndarray, np.ndarray]] = {}
-    n_tokens: int | None = None
-    n_kv_heads: int | None = None
-    for lid, k_s, v_s in staged_pairs:
-        k_thd, v_thd = _finalize_kv_entry_thd_f32(k_s, v_s, lid)
-        t_cur, h_cur, _ = k_thd.shape
-        if n_tokens is None:
-            n_tokens, n_kv_heads = int(t_cur), int(h_cur)
-        elif t_cur != n_tokens or h_cur != n_kv_heads:
-            raise MongrelKVCompatibilityError(
-                f"Layer {lid} shape {(t_cur, h_cur)} disagrees with {(n_tokens, n_kv_heads)}"
-            )
-        layers_kv[lid] = (k_thd, v_thd)
+        layers_kv: dict[int, tuple[np.ndarray, np.ndarray | None]] = {}
+        n_tokens: int | None = None
+        for lid, c_kv_sl, k_pe_sl, kv_lora_rank, qk_rope_head_dim in staged_mla:
+            c_np = np.asarray(c_kv_sl, dtype=np.float32)
+            if (
+                c_np.ndim != 4
+                or c_np.shape[0] != 1
+                or c_np.shape[1] != 1
+                or c_np.shape[3] != kv_lora_rank
+            ):
+                raise MongrelKVCompatibilityError(
+                    f"MLA layer {lid} c_kv shape {c_np.shape} != (1, 1, T, {kv_lora_rank})"
+                )
+            c_thd = np.ascontiguousarray(np.transpose(c_np[0], (1, 0, 2)), dtype=np.float32)
+            _check_finite_numpy(c_thd)
+            if qk_rope_head_dim > 0:
+                assert k_pe_sl is not None
+                p_np = np.asarray(k_pe_sl, dtype=np.float32)
+                if (
+                    p_np.ndim != 4
+                    or p_np.shape[0] != 1
+                    or p_np.shape[1] != 1
+                    or p_np.shape[2] != c_np.shape[2]
+                    or p_np.shape[3] != qk_rope_head_dim
+                ):
+                    raise MongrelKVCompatibilityError(
+                        f"MLA layer {lid} k_pe shape {p_np.shape} != (1, 1, {c_np.shape[2]}, {qk_rope_head_dim})"
+                    )
+                p_thd = np.ascontiguousarray(
+                    np.transpose(p_np[0], (1, 0, 2)), dtype=np.float32
+                )
+                _check_finite_numpy(p_thd)
+                mla_thd = np.ascontiguousarray(
+                    np.concatenate([c_thd, p_thd], axis=-1), dtype=np.float32
+                )
+            else:
+                mla_thd = c_thd
+            t_cur = int(mla_thd.shape[0])
+            if n_tokens is None:
+                n_tokens = t_cur
+            elif t_cur != n_tokens:
+                raise MongrelKVCompatibilityError(
+                    f"MLA layer {lid} n_tokens={t_cur} disagrees with {n_tokens}"
+                )
+            layers_kv[lid] = (mla_thd, None)
+        n_kv_heads = 1
+    else:
+        staged_pairs: list[tuple[int, mx.array, mx.array]] = []
+        eval_list = []
+        for lid in target_lids:
+            if lid >= len(prompt_cache):
+                raise MongrelKVCompatibilityError(
+                    f"Scope {eff_scope!r} layer {lid} out of range for cache length {len(prompt_cache)}"
+                )
+            k_s, v_s = _stage_kv_entry_f32(prompt_cache[lid], lid)
+            staged_pairs.append((lid, k_s, v_s))
+            eval_list.extend((k_s, v_s))
+        if eval_list:
+            mx.eval(*eval_list)
+
+        layers_kv = {}
+        n_tokens = None
+        n_kv_heads = None
+        for lid, k_s, v_s in staged_pairs:
+            k_thd, v_thd = _finalize_kv_entry_thd_f32(k_s, v_s, lid)
+            t_cur, h_cur, _ = k_thd.shape
+            if n_tokens is None:
+                n_tokens, n_kv_heads = int(t_cur), int(h_cur)
+            elif t_cur != n_tokens or h_cur != n_kv_heads:
+                raise MongrelKVCompatibilityError(
+                    f"Layer {lid} shape {(t_cur, h_cur)} disagrees with {(n_tokens, n_kv_heads)}"
+                )
+            layers_kv[lid] = (k_thd, v_thd)
 
     assert n_tokens is not None and n_kv_heads is not None
-    if eff_scope == GENERIC_GLOBAL_SCOPE:
-        layer_quants = {lid: eff_quant for lid in target_lids}
-        if version == 2 and last_layer_q8 and target_lids:
-            layer_quants[target_lids[-1]] = KvQuantKind.INT8_G32
-        return _encode_mkkv_scope8_compat(
-            version=version,
-            n_tokens=n_tokens,
-            n_kv_heads=n_kv_heads,
-            layers_kv=layers_kv,
-            quant=eff_quant,
-            layer_quants=layer_quants,
-            strict_bolt_geometry=strict_bolt_geometry,
-        )
     if version == 1:
         return encode_mkkv_v1(
             scope=eff_scope,
@@ -3952,6 +6273,8 @@ def extract_omlx_mkkv_page(
             layers_kv=layers_kv,
             n_kv_heads=n_kv_heads,
             strict_bolt_geometry=strict_bolt_geometry,
+            max_blob_bytes=max_blob_bytes,
+            max_decoded_bytes=max_decoded_bytes,
         )
     if version == 2:
         layer_quants = {lid: eff_quant for lid in target_lids}
@@ -3964,6 +6287,8 @@ def extract_omlx_mkkv_page(
             layer_quants=layer_quants,
             n_kv_heads=n_kv_heads,
             strict_bolt_geometry=strict_bolt_geometry,
+            max_blob_bytes=max_blob_bytes,
+            max_decoded_bytes=max_decoded_bytes,
         )
     raise MongrelKVValidationError(f"Unsupported MKKV version {version}")
 

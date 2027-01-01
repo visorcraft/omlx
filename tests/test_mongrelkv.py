@@ -1020,6 +1020,7 @@ class TestOMLXMongrelKV(unittest.TestCase):
                 engine_type="batched",
                 estimated_size=0,
                 config_model_type="gemma4_text",
+                engine=engine,
             )
             gs = GlobalSettings(base_path=root / "omlx_home")
             gs.cache.mongrel_kv_dir = None  # Disabled by default!
@@ -1415,6 +1416,8 @@ class TestOMLXMongrelKV(unittest.TestCase):
     def test_cli_settings_validation_and_secret_non_persistence(self) -> None:
         import sys
         from unittest import mock
+
+        from fastapi import HTTPException
 
         captured = []
         with tempfile.TemporaryDirectory() as td:
@@ -3196,11 +3199,13 @@ class TestOMLXMongrelKV(unittest.TestCase):
                     page_cache=cache,
                 )
                 self.assertEqual(cache.stats["digest_misses"], 1)
+                self.assertEqual(cache.stats["stat_fast_path_misses"], 1)
                 pc1, _, _, _ = hydrate_omlx_prompt_cache(
                     model, [1, 2, 3], prep1, page_cache=cache
                 )
                 self.assertEqual(cache.stats["hydrated_misses"], 1)
-                # Second call hits both digest cache AND hydrated MLX cache!
+                # Second call hits TOCTOU-safe stat-verified hydrated-first fast path
+                # AND hydrated MLX cache (skipping full-file read & SHA-256 re-hash)!
                 prep2 = prepare_mongrelkv_injection(
                     MongrelKVRequestOptions(page="s8.mkkv"),
                     allowed_dir=tp,
@@ -3208,7 +3213,9 @@ class TestOMLXMongrelKV(unittest.TestCase):
                     model_key="llama-gpu",
                     page_cache=cache,
                 )
-                self.assertEqual(cache.stats["digest_hits"], 1)
+                self.assertEqual(cache.stats["stat_fast_path_hits"], 1)
+                self.assertEqual(cache.stats["digest_hits"], 0)
+                self.assertIsNone(prep2.raw_blob)
                 pc2, _, _, _ = hydrate_omlx_prompt_cache(
                     model, [1, 2, 3], prep2, page_cache=cache
                 )
@@ -3227,6 +3234,9 @@ class TestOMLXMongrelKV(unittest.TestCase):
                 )
 
             # 3. TOCTOU safety: tampering file on disk immediately rejects under default immutable_page_cache=False.
+            import time as _time
+
+            _time.sleep(0.02)
             bad = bytearray(blob)
             bad[-1] ^= 0xFF
             p.write_bytes(bytes(bad))
@@ -3608,6 +3618,2375 @@ class TestOMLXMongrelKV(unittest.TestCase):
             diff_eng._diffusion_family = "block"
             with self.assertRaises(InvalidRequestError):
                 diff_eng._validate_diffusion_request(kwargs={"mongrel_kv": prep})
+
+    def test_feature1_multipage_composition_vlm_batched_and_fail_closed(self) -> None:
+        """Feature 1: multi-page composition on VLMBatchedEngine, BatchedEngine, and pure-GQA."""
+        import asyncio
+
+        from mlx_lm.models import llama as llama_mod
+        from mlx_lm.models.cache import make_prompt_cache
+        from mlx_vlm.models.gemma4 import Model as VlmGemma4Model
+        from mlx_vlm.models.gemma4.config import ModelConfig, TextConfig, VisionConfig
+        from pydantic import ValidationError as PydanticValidationError
+
+        from omlx.api.shared_models import MAX_PAGES_PER_REQUEST, MongrelKVPageSpec
+        from omlx.engine.batched import BatchedEngine
+        from omlx.engine.vlm import VLMBatchedEngine, _VLMPreparedPrompt
+        from omlx.engine_core import AsyncEngineCore, EngineConfig
+        from omlx.models.vlm import VLMModelAdapter
+
+        # 1. Schema validation & mutual-exclusion edge cases.
+        with self.assertRaises(PydanticValidationError):
+            MongrelKVRequestOptions()
+        with self.assertRaises(PydanticValidationError):
+            MongrelKVRequestOptions(page="a.mkkv", pages=[MongrelKVPageSpec(page="b.mkkv")])
+        with self.assertRaises(PydanticValidationError):
+            MongrelKVRequestOptions(pages=[])
+        with self.assertRaises(PydanticValidationError):
+            MongrelKVRequestOptions(
+                pages=[MongrelKVPageSpec(page=f"p{i}.mkkv") for i in range(MAX_PAGES_PER_REQUEST + 1)]
+            )
+        with self.assertRaises(PydanticValidationError):
+            MongrelKVRequestOptions(
+                pages=[MongrelKVPageSpec(page="a.mkkv")], pos_offset=0
+            )
+        with self.assertRaises(PydanticValidationError):
+            MongrelKVRequestOptions(
+                pages=[MongrelKVPageSpec(page="a.mkkv")], expected_sha256="0" * 64
+            )
+        with self.assertRaises(PydanticValidationError):
+            MongrelKVPageSpec.model_validate({"page": "a.mkkv", "pos_offset": True})
+        with self.assertRaises(PydanticValidationError):
+            MongrelKVRequestOptions(
+                pages=[
+                    MongrelKVPageSpec(page="a.mkkv", pos_offset=10),
+                    MongrelKVPageSpec(page="b.mkkv", pos_offset=5),
+                ]
+            )
+        with self.assertRaises(InvalidRequestError):
+            normalize_mongrel_kv_request(
+                {"pages": [{"page": "a.mkkv"}, {"page": "b.mkkv"}]},
+                mongrel_kv_page="a.mkkv",
+            )
+
+        # 2. Synthetic 4-bit bfloat16 mlx_vlm Gemma-4 model for VLMBatchedEngine + BatchedEngine.
+        mx.random.seed(123)
+        layer_types = [
+            "full_attention" if i in (2, 5) else "sliding_attention" for i in range(6)
+        ]
+        tcfg = TextConfig(
+            hidden_size=64,
+            num_hidden_layers=6,
+            intermediate_size=64,
+            num_attention_heads=4,
+            head_dim=32,
+            global_head_dim=64,
+            num_key_value_heads=2,
+            num_global_key_value_heads=2,
+            num_kv_shared_layers=0,
+            hidden_size_per_layer_input=0,
+            vocab_size=64,
+            sliding_window=16,
+            sliding_window_pattern=3,
+            layer_types=layer_types,
+            attention_k_eq_v=True,
+            use_double_wide_mlp=False,
+            rope_parameters={
+                "sliding_attention": {"rope_theta": 10000.0, "rope_type": "default"},
+                "full_attention": {
+                    "rope_theta": 1_000_000.0,
+                    "partial_rotary_factor": 0.25,
+                    "rope_type": "proportional",
+                },
+            },
+        )
+        vcfg = VisionConfig(
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            head_dim=16,
+            global_head_dim=16,
+        )
+        vlm_model = VlmGemma4Model(
+            ModelConfig(text_config=tcfg, vision_config=vcfg, hidden_size=64, vocab_size=64)
+        )
+        nn.quantize(vlm_model.language_model, group_size=32, bits=4)
+        vlm_model.language_model.set_dtype(mx.bfloat16)
+        adapter = VLMModelAdapter(vlm_model)
+
+        base_tokens = [2, 5, 6, 7, 8, 9, 10, 11, 12, 13]  # N1 = 10
+        proj_tokens = [2, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]  # N2 = 12
+        alt_tokens = [2, 40, 41, 42, 43, 44, 45]  # N3 = 7
+        query_tokens = [2, 50, 51, 52, 53]
+
+        def _extract_bf16(toks: list[int]) -> tuple[bytes, list]:
+            c = adapter.make_cache()
+            _ = adapter(mx.array([toks], dtype=mx.int32), cache=c)
+            mx.eval([x.state for x in c])
+            b = omlx_mk.extract_omlx_mkkv_page(
+                adapter,
+                c,
+                version=2,
+                scope="generic_global",
+                quant=KvQuantKind.BF16,
+                last_layer_q8=False,
+            )
+            return b, c
+
+        base_blob, base_cache = _extract_bf16(base_tokens)
+        proj_blob, proj_cache = _extract_bf16(proj_tokens)
+        alt_blob, _ = _extract_bf16(alt_tokens)
+
+        # Build sequential reference cache: base_rules at [0..N1) + project_notes rebased to [N1..N1+N2).
+        ref_cache = adapter.make_cache()
+        for lid in (2, 5):
+            k1 = base_cache[lid].keys[:, :, : len(base_tokens), :]
+            v1 = base_cache[lid].values[:, :, : len(base_tokens), :]
+            k2_thd = np.transpose(
+                np.asarray(
+                    proj_cache[lid].keys[:, :, : len(proj_tokens), :].astype(mx.float32)
+                )[0],
+                (1, 0, 2),
+            )
+            k2_rebased = rebase_partial_rope_keys(
+                k2_thd,
+                delta_pos=len(base_tokens),
+                rope_dim=16,
+                rope_base=1_000_000.0,
+                rope_type="proportional",
+            )
+            k2_mx = mx.array(np.transpose(k2_rebased, (1, 0, 2))[None, ...], dtype=mx.bfloat16)
+            v2_mx = proj_cache[lid].values[:, :, : len(proj_tokens), :]
+            ref_cache[lid].update_and_fetch(
+                mx.concatenate([k1, k2_mx], axis=2),
+                mx.concatenate([v1, v2_mx], axis=2),
+            )
+        ref_lg = adapter(mx.array([query_tokens], dtype=mx.int32), cache=ref_cache)
+        ref_toks = [int(mx.argmax(ref_lg[0, -1, :]).item())]
+        for _ in range(3):
+            lg = adapter(mx.array([[ref_toks[-1]]], dtype=mx.int32), cache=ref_cache)
+            ref_toks.append(int(mx.argmax(lg[0, -1, :]).item()))
+        ref_str = " ".join(str(t) for t in ref_toks)
+
+        class _DummyTok:
+            eos_token_ids = {63}
+            eos_token_id = 63
+
+            def encode(self, s, add_special_tokens=True):
+                return [int(x) for x in str(s).split() if x.isdigit()] or [2]
+
+            def decode(self, ids):
+                return " ".join(str(x) for x in ids)
+
+            @property
+            def detokenizer(self):
+                class _Detok:
+                    def __init__(self):
+                        self.toks: list[int] = []
+                        self._last = ""
+
+                    def reset(self):
+                        self.toks = []
+                        self._last = ""
+
+                    def add_token(self, t):
+                        self.toks.append(t)
+                        self._last = f"{t} "
+
+                    def finalize(self):
+                        self._last = ""
+
+                    @property
+                    def last_segment(self):
+                        return self._last
+
+                    @property
+                    def text(self):
+                        return " ".join(str(x) for x in self.toks)
+
+                return _Detok()
+
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td)
+            (pdir / "base_rules.mkkv").write_bytes(base_blob)
+            (pdir / "project_notes.mkkv").write_bytes(proj_blob)
+            (pdir / "alt_notes.mkkv").write_bytes(alt_blob)
+            pcache = omlx_mk.MongrelKVPageCache()
+
+            # Auto-chained offsets (0, N1) match explicit contiguous offsets (0, N1).
+            prep_auto = prepare_mongrelkv_injection(
+                MongrelKVRequestOptions(
+                    pages=[
+                        MongrelKVPageSpec(page="base_rules.mkkv", pos_offset=0),
+                        MongrelKVPageSpec(page="project_notes.mkkv"),
+                    ]
+                ),
+                allowed_dir=pdir,
+                model=adapter,
+                model_key="gemma4-multi",
+                num_prompt_tokens=len(query_tokens),
+                page_cache=pcache,
+            )
+            self.assertTrue(prep_auto.is_multi_page)
+            self.assertEqual(
+                [p.pos_offset for p in prep_auto.resolved_pages],
+                [0, len(base_tokens)],
+            )
+            self.assertEqual(
+                prep_auto.total_page_tokens, len(base_tokens) + len(proj_tokens)
+            )
+
+            prep_explicit = prepare_mongrelkv_injection(
+                MongrelKVRequestOptions(
+                    pages=[
+                        MongrelKVPageSpec(page="base_rules.mkkv", pos_offset=0),
+                        MongrelKVPageSpec(
+                            page="project_notes.mkkv", pos_offset=len(base_tokens)
+                        ),
+                    ]
+                ),
+                allowed_dir=pdir,
+                model=adapter,
+                model_key="gemma4-multi",
+                num_prompt_tokens=len(query_tokens),
+                page_cache=pcache,
+            )
+            self.assertEqual(prep_auto.cache_salt, prep_explicit.cache_salt)
+
+            # Non-contiguous gapped pos_offset (> N1) MUST fail closed (MLX KVCache cannot represent gaps).
+            with self.assertRaises(InvalidRequestError):
+                prepare_mongrelkv_injection(
+                    MongrelKVRequestOptions(
+                        pages=[
+                            MongrelKVPageSpec(page="base_rules.mkkv", pos_offset=0),
+                            MongrelKVPageSpec(
+                                page="project_notes.mkkv", pos_offset=len(base_tokens) + 4
+                            ),
+                        ]
+                    ),
+                    allowed_dir=pdir,
+                    model=adapter,
+                    model_key="gemma4-multi",
+                    num_prompt_tokens=len(query_tokens),
+                    page_cache=pcache,
+                )
+
+            # Overlapping offset (< N1) fails closed!
+            with self.assertRaises(InvalidRequestError):
+                prepare_mongrelkv_injection(
+                    MongrelKVRequestOptions(
+                        pages=[
+                            MongrelKVPageSpec(page="base_rules.mkkv", pos_offset=0),
+                            MongrelKVPageSpec(
+                                page="project_notes.mkkv", pos_offset=len(base_tokens) - 1
+                            ),
+                        ]
+                    ),
+                    allowed_dir=pdir,
+                    model=adapter,
+                    model_key="gemma4-multi",
+                    num_prompt_tokens=len(query_tokens),
+                    page_cache=pcache,
+                )
+
+            # Combined max_decoded_bytes ceiling emits exact full-composition minimum hint!
+            p0_decoded = omlx_mk._mkkv_page_decoded_fp32_bytes(parse_mkkv(base_blob, decode_tensors=False))
+            p1_decoded = omlx_mk._mkkv_page_decoded_fp32_bytes(parse_mkkv(proj_blob, decode_tensors=False))
+            total_decoded = p0_decoded + p1_decoded
+            for cap in (total_decoded - 1, p0_decoded - 1):
+                with self.assertRaises(InvalidRequestError) as cm:
+                    prepare_mongrelkv_injection(
+                        MongrelKVRequestOptions(
+                            pages=[
+                                MongrelKVPageSpec(page="base_rules.mkkv"),
+                                MongrelKVPageSpec(page="project_notes.mkkv"),
+                            ]
+                        ),
+                        allowed_dir=pdir,
+                        model=adapter,
+                        model_key="gemma4-multi",
+                        num_prompt_tokens=len(query_tokens),
+                        page_cache=omlx_mk.MongrelKVPageCache(),
+                        max_decoded_bytes=cap,
+                    )
+                self.assertIn(f"at least {total_decoded}", str(cm.exception))
+            prep_exact_cap = prepare_mongrelkv_injection(
+                MongrelKVRequestOptions(
+                    pages=[
+                        MongrelKVPageSpec(page="base_rules.mkkv"),
+                        MongrelKVPageSpec(page="project_notes.mkkv"),
+                    ]
+                ),
+                allowed_dir=pdir,
+                model=adapter,
+                model_key="gemma4-multi",
+                num_prompt_tokens=len(query_tokens),
+                page_cache=omlx_mk.MongrelKVPageCache(),
+                max_decoded_bytes=total_decoded,
+            )
+            self.assertEqual(prep_exact_cap.total_page_tokens, len(base_tokens) + len(proj_tokens))
+
+            # Non-zero captured_token_origin=4 on page[1] yields delta_pos = N1 - 4.
+            raw_o4 = b"proj-origin4"
+            (pdir / "proj_orig4.raw").write_bytes(raw_o4)
+            (pdir / "proj_orig4.mkkv").write_bytes(proj_blob)
+            man_o4 = _make_canonical_manifest(
+                raw_o4,
+                proj_blob,
+                payload_reference="proj_orig4.mkkv",
+                captured_token_origin=4,
+            )
+            man_o4["principal_scope"] = [0, 0]
+            man_o4["layer_set"] = [2, 5]
+            man_o4["shape"] = [2, len(proj_tokens), 2]
+            (pdir / "proj_orig4.manifest.json").write_text(json.dumps(man_o4), encoding="utf-8")
+            prep_o4 = prepare_mongrelkv_injection(
+                MongrelKVRequestOptions(
+                    pages=[
+                        MongrelKVPageSpec(page="base_rules.mkkv"),
+                        MongrelKVPageSpec(page="proj_orig4.mkkv"),
+                    ]
+                ),
+                allowed_dir=pdir,
+                model=adapter,
+                model_key="gemma4-multi",
+                num_prompt_tokens=len(query_tokens),
+                page_cache=pcache,
+            )
+            _, _, _, sum_o4 = hydrate_omlx_prompt_cache(
+                adapter, query_tokens, prep_o4, page_cache=pcache
+            )
+            self.assertEqual(sum_o4.extra_metadata["page_deltas"], [0, len(base_tokens) - 4])
+            # Composed cache_salt MUST incorporate captured_token_origin!
+            self.assertNotEqual(prep_o4.cache_salt, prep_auto.cache_salt)
+            # Cross-page distinct principal_scope ([1,1] vs [2,2] AND [0,0]/unscoped vs [2,2]) MUST fail closed!
+            man_ps1 = dict(man_o4, principal_scope=[1, 1], captured_token_origin=0, payload_reference="proj_ps1.mkkv")
+            (pdir / "proj_ps1.raw").write_bytes(raw_o4)
+            (pdir / "proj_ps1.mkkv").write_bytes(proj_blob)
+            (pdir / "proj_ps1.manifest.json").write_text(json.dumps(man_ps1), encoding="utf-8")
+            man_ps2 = dict(man_o4, principal_scope=[2, 2], captured_token_origin=0, payload_reference="proj_ps2.mkkv")
+            (pdir / "proj_ps2.raw").write_bytes(raw_o4)
+            (pdir / "proj_ps2.mkkv").write_bytes(proj_blob)
+            (pdir / "proj_ps2.manifest.json").write_text(json.dumps(man_ps2), encoding="utf-8")
+            for pair in (
+                ("proj_ps1.mkkv", "proj_ps2.mkkv"),
+                ("base_rules.mkkv", "proj_ps2.mkkv"),
+            ):
+                with self.assertRaises(InvalidRequestError):
+                    prepare_mongrelkv_injection(
+                        MongrelKVRequestOptions(
+                            pages=[
+                                MongrelKVPageSpec(page=pair[0]),
+                                MongrelKVPageSpec(page=pair[1]),
+                            ]
+                        ),
+                        allowed_dir=pdir,
+                        model=adapter,
+                        model_key="gemma4-multi",
+                        num_prompt_tokens=len(query_tokens),
+                        page_cache=pcache,
+                    )
+
+            # Fail closed on non-composable CHSP recurrent pages in multi-page composition!
+            cmodel = _make_cascade_nemotron_model()
+            chsp_blob = _capture_cascade_chsp(cmodel, [2, 3, 4], HybridRecurrentQuant.FP32)
+            (pdir / "c1.chsp").write_bytes(chsp_blob)
+            (pdir / "c2.chsp").write_bytes(chsp_blob)
+            with self.assertRaises(InvalidRequestError) as cm_chsp:
+                prepare_mongrelkv_injection(
+                    MongrelKVRequestOptions(
+                        pages=[
+                            MongrelKVPageSpec(page="c1.chsp"),
+                            MongrelKVPageSpec(page="c2.chsp"),
+                        ]
+                    ),
+                    allowed_dir=pdir,
+                    model=cmodel,
+                    model_key="cascade-multi",
+                    num_prompt_tokens=4,
+                    page_cache=pcache,
+                )
+            self.assertIn("recurrent", str(cm_chsp.exception).lower())
+
+            # Fail closed on local SWA scope (fa_plus_22) in multi-page composition!
+            bolt_model = _make_bolt_gemma4_model()
+            swa_blob = encode_mkkv_v2(
+                scope="fa_plus_22",
+                n_tokens=2,
+                layers_kv={
+                    lid: (
+                        np.zeros((2, 2, 64), dtype=np.float32),
+                        np.zeros((2, 2, 64), dtype=np.float32),
+                    )
+                    for lid in (5, 11, 17, 22, 23)
+                },
+                layer_quants={lid: KvQuantKind.BF16 for lid in (5, 11, 17, 22, 23)},
+            )
+            (pdir / "swa1.mkkv").write_bytes(swa_blob)
+            (pdir / "swa2.mkkv").write_bytes(swa_blob)
+            with self.assertRaises(InvalidRequestError):
+                prepare_mongrelkv_injection(
+                    MongrelKVRequestOptions(
+                        pages=[
+                            MongrelKVPageSpec(page="swa1.mkkv"),
+                            MongrelKVPageSpec(page="swa2.mkkv"),
+                        ]
+                    ),
+                    allowed_dir=pdir,
+                    model=bolt_model,
+                    model_key="bolt-swa-multi",
+                    num_prompt_tokens=4,
+                    page_cache=pcache,
+                )
+
+            # Fail closed on mismatched base_fingerprint & system_prompt_sha256 across pages!
+            fp_a = hashlib.sha256(b"fp-a").hexdigest()
+            fp_b = hashlib.sha256(b"fp-b").hexdigest()
+            for name, blob, vo, sys_s in (
+                ("m_a.mkkv", base_blob, fp_a, compute_system_prompt_sha256("sys-a")),
+                ("m_b_fp.mkkv", proj_blob, fp_b, compute_system_prompt_sha256("sys-a")),
+                ("m_b_sys.mkkv", proj_blob, fp_a, compute_system_prompt_sha256("sys-b")),
+            ):
+                rb = f"raw-{name}".encode()
+                stem = Path(name).stem
+                (pdir / f"{stem}.raw").write_bytes(rb)
+                (pdir / name).write_bytes(blob)
+                man = _make_canonical_manifest(
+                    rb,
+                    blob,
+                    payload_reference=name,
+                    system_prompt_sha256=sys_s,
+                    vo_basis_sha256=vo,
+                )
+                man["layer_set"] = [2, 5]
+                man["shape"] = [2, parse_mkkv(blob, decode_tensors=False).n_tokens, 2]
+                (pdir / f"{stem}.manifest.json").write_text(json.dumps(man), encoding="utf-8")
+
+            with self.assertRaises(InvalidRequestError):
+                prepare_mongrelkv_injection(
+                    MongrelKVRequestOptions(
+                        pages=[
+                            MongrelKVPageSpec(page="m_a.mkkv"),
+                            MongrelKVPageSpec(page="m_b_fp.mkkv"),
+                        ]
+                    ),
+                    allowed_dir=pdir,
+                    model=adapter,
+                    model_key="gemma4-multi",
+                    effective_system_prompt="sys-a",
+                    num_prompt_tokens=len(query_tokens),
+                    page_cache=pcache,
+                )
+            with self.assertRaises(InvalidRequestError):
+                prepare_mongrelkv_injection(
+                    MongrelKVRequestOptions(
+                        pages=[
+                            MongrelKVPageSpec(page="m_a.mkkv"),
+                            MongrelKVPageSpec(page="m_b_sys.mkkv"),
+                        ]
+                    ),
+                    allowed_dir=pdir,
+                    model=adapter,
+                    model_key="gemma4-multi",
+                    effective_system_prompt="sys-a",
+                    num_prompt_tokens=len(query_tokens),
+                    page_cache=pcache,
+                )
+            # Mixed present/missing system_prompt_sha256 or model_fingerprint MUST fail closed!
+            with self.assertRaises(InvalidRequestError):
+                prepare_mongrelkv_injection(
+                    MongrelKVRequestOptions(
+                        pages=[
+                            MongrelKVPageSpec(page="m_a.mkkv"),
+                            MongrelKVPageSpec(page="project_notes.mkkv"),
+                        ]
+                    ),
+                    allowed_dir=pdir,
+                    model=adapter,
+                    model_key="gemma4-multi",
+                    effective_system_prompt="sys-a",
+                    num_prompt_tokens=len(query_tokens),
+                    page_cache=pcache,
+                )
+            # Stateless MKKV on a hybrid recurrent model (Cascade/Nemotron-H) MUST fail closed!
+            c_mkkv_blob = encode_mkkv_v1(
+                scope="generic_global",
+                quant=KvQuantKind.BF16,
+                n_tokens=2,
+                layers_kv={
+                    2: (
+                        np.zeros((2, 2, 16), dtype=np.float32),
+                        np.zeros((2, 2, 16), dtype=np.float32),
+                    )
+                },
+                n_kv_heads=2,
+            )
+            (pdir / "c_mkkv.mkkv").write_bytes(c_mkkv_blob)
+            with self.assertRaises(InvalidRequestError):
+                prepare_mongrelkv_injection(
+                    MongrelKVRequestOptions(page="c_mkkv.mkkv"),
+                    allowed_dir=pdir,
+                    model=cmodel,
+                    model_key="cascade-mkkv-reject",
+                    num_prompt_tokens=4,
+                    page_cache=pcache,
+                )
+            # Scheduler._mongrel_kv_page_tokens handles CHSP (no n_tokens) without AttributeError!
+            c_prep = prepare_mongrelkv_injection(
+                MongrelKVRequestOptions(page="c1.chsp"),
+                allowed_dir=pdir,
+                model=cmodel,
+                model_key="cascade-chsp-toks",
+                num_prompt_tokens=4,
+                page_cache=pcache,
+            )
+            self.assertEqual(Scheduler._mongrel_kv_page_tokens(c_prep), 3)
+
+            # 3. End-to-end VLMBatchedEngine AND BatchedEngine parity & cached_tokens == N1 + N2!
+            async def _run_multipage_engines() -> None:
+                # 3a. VLMBatchedEngine
+                vlm_eng = VLMBatchedEngine("gemma4-vlm-multi", enable_thinking=False)
+                vlm_eng._loaded = True
+                vlm_eng._vlm_model = vlm_model
+                vlm_eng._adapter = adapter
+                vlm_eng._tokenizer = _DummyTok()
+                vlm_eng._diffusion_family = None
+                vlm_eng._model_type = "gemma4"
+                vlm_eng._engine = AsyncEngineCore(
+                    model=adapter,
+                    tokenizer=_DummyTok(),
+                    config=EngineConfig(
+                        model_name="gemma4-vlm-multi",
+                        scheduler_config=SchedulerConfig(
+                            max_num_seqs=2,
+                            prefill_step_size=64,
+                            chunked_prefill=False,
+                            paged_ssd_cache_dir=None,
+                        ),
+                    ),
+                )
+                await vlm_eng._engine.engine.start()
+                try:
+                    out_vlm = await vlm_eng.generate(
+                        prompt=list(query_tokens),
+                        max_tokens=4,
+                        temperature=0.0,
+                        mongrel_kv=prep_auto,
+                        bypass_prefix_cache=True,
+                        skip_cache_store=True,
+                    )
+                    self.assertEqual(out_vlm.text.strip(), ref_str)
+                    self.assertEqual(
+                        out_vlm.cached_tokens, len(base_tokens) + len(proj_tokens)
+                    )
+
+                    # Reuse base_rules.mkkv from hydrated_cache when composing with alt_notes.mkkv!
+                    hits_before = pcache.stats["hydrated_hits"]
+                    prep_alt = prepare_mongrelkv_injection(
+                        MongrelKVRequestOptions(
+                            pages=[
+                                MongrelKVPageSpec(page="base_rules.mkkv"),
+                                MongrelKVPageSpec(page="alt_notes.mkkv"),
+                            ]
+                        ),
+                        allowed_dir=pdir,
+                        model=adapter,
+                        model_key="gemma4-multi",
+                        num_prompt_tokens=len(query_tokens),
+                        page_cache=pcache,
+                    )
+                    prep_prompt = _VLMPreparedPrompt(
+                        prompt="query", token_ids=list(query_tokens)
+                    )
+                    out_alt = await vlm_eng.chat(
+                        messages=[{"role": "user", "content": "query"}],
+                        max_tokens=4,
+                        temperature=0.0,
+                        _prepared_prompt=prep_prompt,
+                        mongrel_kv=prep_alt,
+                        bypass_prefix_cache=True,
+                        skip_cache_store=True,
+                    )
+                    self.assertEqual(
+                        out_alt.cached_tokens, len(base_tokens) + len(alt_tokens)
+                    )
+                    self.assertGreater(pcache.stats["hydrated_hits"], hits_before)
+                finally:
+                    await vlm_eng._engine.stop()
+
+                # 3b. BatchedEngine on gemma4 language_model (same weights & reference output)
+                batched_eng = BatchedEngine("gemma4-batched-multi", enable_thinking=False)
+                batched_eng._loaded = True
+                batched_eng._model = adapter
+                batched_eng._tokenizer = _DummyTok()
+                batched_eng._model_type = "gemma4"
+                batched_eng._engine = AsyncEngineCore(
+                    model=adapter,
+                    tokenizer=_DummyTok(),
+                    config=EngineConfig(
+                        model_name="gemma4-batched-multi",
+                        scheduler_config=SchedulerConfig(
+                            max_num_seqs=2,
+                            prefill_step_size=64,
+                            chunked_prefill=False,
+                            paged_ssd_cache_dir=None,
+                        ),
+                    ),
+                )
+                await batched_eng._engine.engine.start()
+                try:
+                    out_batched = await batched_eng.generate(
+                        prompt=list(query_tokens),
+                        max_tokens=4,
+                        temperature=0.0,
+                        mongrel_kv=prep_explicit,
+                        bypass_prefix_cache=True,
+                        skip_cache_store=True,
+                    )
+                    self.assertEqual(out_batched.text.strip(), ref_str)
+                    self.assertEqual(
+                        out_batched.cached_tokens, len(base_tokens) + len(proj_tokens)
+                    )
+                finally:
+                    await batched_eng._engine.stop()
+
+            asyncio.run(_run_multipage_engines())
+
+            # 4. Pure-GQA multi-page composition supports is_pure_gqa=True and exact cached_tokens.
+            mx.random.seed(55)
+            lcfg = llama_mod.ModelArgs(
+                model_type="llama",
+                hidden_size=64,
+                num_hidden_layers=2,
+                intermediate_size=128,
+                num_attention_heads=4,
+                rms_norm_eps=1e-5,
+                vocab_size=128,
+                head_dim=32,
+                num_key_value_heads=2,
+            )
+            lmodel = llama_mod.Model(lcfg)
+            lc1 = make_prompt_cache(lmodel)
+            _ = lmodel(mx.array([[1, 2, 3, 4]], dtype=mx.int32), cache=lc1)
+            mx.eval([c.state for c in lc1])
+            lc2 = make_prompt_cache(lmodel)
+            _ = lmodel(mx.array([[5, 6, 7, 8, 9]], dtype=mx.int32), cache=lc2)
+            mx.eval([c.state for c in lc2])
+            (pdir / "l1.mkkv").write_bytes(
+                omlx_mk.extract_omlx_mkkv_page(
+                    lmodel, lc1, version=2, scope="generic_global", quant=KvQuantKind.BF16, last_layer_q8=False
+                )
+            )
+            (pdir / "l2.mkkv").write_bytes(
+                omlx_mk.extract_omlx_mkkv_page(
+                    lmodel, lc2, version=2, scope="generic_global", quant=KvQuantKind.BF16, last_layer_q8=False
+                )
+            )
+            lprep = prepare_mongrelkv_injection(
+                MongrelKVRequestOptions(
+                    pages=[MongrelKVPageSpec(page="l1.mkkv"), MongrelKVPageSpec(page="l2.mkkv")]
+                ),
+                allowed_dir=pdir,
+                model=lmodel,
+                model_key="llama-multi",
+                num_prompt_tokens=4,
+                page_cache=pcache,
+            )
+            self.assertTrue(lprep.is_pure_gqa)
+            self.assertEqual(lprep.total_page_tokens, 9)
+            lhc, lrem, lcached, _ = hydrate_omlx_prompt_cache(
+                lmodel, [10, 11, 12, 13], lprep, page_cache=pcache
+            )
+            self.assertEqual(lrem, [10, 11, 12, 13])
+            self.assertEqual(lcached, 9)
+            self.assertEqual(lhc[0].offset, 9)
+            self.assertEqual(lhc[1].offset, 9)
+
+    def test_feature2_model_alias_profiles_and_x_mongrel_kv_page_header(self) -> None:
+        """Feature 2: --mongrel-kv-profiles virtual aliases and X-Mongrel-KV-Page header."""
+        import sys
+        from unittest import mock
+
+        from fastapi import HTTPException
+
+        model = _make_bolt_gemma4_model()
+        blob_rules = _capture_bolt_mkkv_v2(model, [10, 11, 12])  # N1 = 3
+        blob_proj = _capture_bolt_mkkv_v2(model, [20, 21, 22, 23])  # N2 = 4
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            page_dir = root / "pages"
+            model_dir = root / "model_dir"
+            page_dir.mkdir()
+            model_dir.mkdir()
+            (root / "outside.mkkv").write_bytes(blob_rules)
+
+            sys_prompt = "You are a specialist video agent."
+            sys_sha = compute_system_prompt_sha256(sys_prompt)
+            good_vo = hashlib.sha256(b"alias-vo-good").hexdigest()
+            bad_vo = hashlib.sha256(b"alias-vo-bad").hexdigest()
+            hmac_key = b"alias-hmac-secret"
+
+            (model_dir / BASE_FINGERPRINT_FILENAME).write_text(
+                json.dumps(
+                    {
+                        "schema": BASE_FINGERPRINT_SCHEMA_V2,
+                        "vo_basis_sha256": good_vo,
+                        "is_oscar_rv_folded": False,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            def _write_bundle(
+                stem: str,
+                blob: bytes,
+                *,
+                vo: str = good_vo,
+                sys_s: str | None = sys_sha,
+                key: bytes | None = hmac_key,
+            ) -> None:
+                raw_b = f"raw-{stem}".encode()
+                (page_dir / f"{stem}.raw").write_bytes(raw_b)
+                (page_dir / f"{stem}.mkkv").write_bytes(blob)
+                man = _make_canonical_manifest(
+                    raw_b,
+                    blob,
+                    payload_reference=f"{stem}.mkkv",
+                    system_prompt_sha256=sys_s,
+                    vo_basis_sha256=vo,
+                    is_oscar_rv_folded=False,
+                    hmac_key=None,
+                )
+                man["shape"] = [4, parse_mkkv(blob, decode_tensors=False).n_tokens, 2]
+                if key is not None:
+                    man["manifest_hmac_hex"] = sign_manifest_hmac(man, key)
+                (page_dir / f"{stem}.manifest.json").write_text(
+                    json.dumps(man), encoding="utf-8"
+                )
+
+            _write_bundle("video_rules", blob_rules)
+            _write_bundle("project_bg", blob_proj)
+            _write_bundle("comp_rules", blob_rules, sys_s=None)
+            _write_bundle("bad_vo", blob_rules, vo=bad_vo)
+            (page_dir / "corrupt.mkkv").write_bytes(b"NOT_A_VALID_MKKV_BLOB")
+            (page_dir / "sym_rules.mkkv").symlink_to(page_dir / "video_rules.mkkv")
+
+            profiles_path = root / "profiles.json"
+            profiles_doc = {
+                "gemma-video-agent": {
+                    "model": "bolt",
+                    "pages": [
+                        {"page": "video_rules.mkkv"},
+                        {"page": "project_bg.mkkv"},
+                    ],
+                    "disable_thinking": True,
+                },
+                "gemma-comp-agent": {
+                    "model": "bolt",
+                    "page": "comp_rules.mkkv",
+                    "disable_thinking": True,
+                },
+                "ghost-agent": {
+                    "model": "nonexistent-model",
+                    "page": "comp_rules.mkkv",
+                },
+                "bolt": {
+                    "model": "bolt",
+                    "page": "comp_rules.mkkv",
+                },
+            }
+            profiles_path.write_text(json.dumps(profiles_doc), encoding="utf-8")
+
+            # 1. CLI & settings validation for --mongrel-kv-profiles.
+            captured_args = []
+            with (
+                mock.patch.object(
+                    omlx_cli, "serve_command", side_effect=lambda a: captured_args.append(a)
+                ),
+                mock.patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "omlx",
+                        "serve",
+                        "--enable-mongrel-kv-dir",
+                        str(page_dir),
+                        "--mongrel-kv-profiles",
+                        str(profiles_path),
+                    ],
+                ),
+            ):
+                omlx_cli.main()
+            cli_args = captured_args[-1]
+            self.assertEqual(cli_args.mongrel_kv_profiles, str(profiles_path))
+            self.assertTrue(_has_cli_overrides(cli_args))
+
+            settings = GlobalSettings(base_path=root / "omlx_home")
+            settings._apply_cli_overrides(cli_args)
+            self.assertEqual(settings.cache.mongrel_kv_profiles, str(profiles_path))
+            self.assertEqual(settings.validate(), [])
+            dumped = settings.cache.to_dict()
+            self.assertEqual(dumped["mongrel_kv_profiles"], str(profiles_path))
+            self.assertEqual(
+                type(settings.cache).from_dict(dumped).mongrel_kv_profiles,
+                str(profiles_path),
+            )
+            # Fail closed if mongrel_kv_dir is missing when mongrel_kv_profiles is set.
+            settings.cache.mongrel_kv_dir = None
+            self.assertTrue(any("mongrel_kv_profiles" in e for e in settings.validate()))
+
+            # 2. load_mongrel_kv_profiles fail-closed checks.
+            loaded_profiles = omlx_mk.load_mongrel_kv_profiles(
+                profiles_path, allowed_dir=page_dir, hmac_key=hmac_key
+            )
+            self.assertIn("gemma-video-agent", loaded_profiles)
+            self.assertEqual(len(loaded_profiles["gemma-video-agent"].mongrel_kv.resolved_page_specs()), 2)
+
+            with self.assertRaises(ValueError):
+                omlx_mk.load_mongrel_kv_profiles(profiles_path, allowed_dir=None)
+            with self.assertRaises(ValueError):
+                omlx_mk.load_mongrel_kv_profiles(
+                    profiles_path, allowed_dir=page_dir, hmac_key=b"wrong-hmac"
+                )
+
+            bad_profiles_cases = [
+                {},  # empty
+                {"a": {"model": "bolt", "page": "missing.mkkv"}},
+                {"a": {"model": "bolt", "page": "corrupt.mkkv"}},
+                {"a": {"model": "bolt", "page": "sym_rules.mkkv"}},
+                {"a": {"model": "bolt", "page": "../outside.mkkv"}},
+                {"a": {"model": "bolt", "page": "video_rules.mkkv", "unknown_field": 1}},
+                {"a": {"model": "bolt", "page": "video_rules.mkkv", "disable_thinking": "yes"}},
+                {
+                    "a": {
+                        "model": "bolt",
+                        "pages": [
+                            {"page": "video_rules.mkkv", "pos_offset": 0},
+                            {"page": "project_bg.mkkv", "pos_offset": 1},
+                        ],
+                    }
+                },
+            ]
+            for idx, bad_doc in enumerate(bad_profiles_cases):
+                bp = root / f"bad_prof_{idx}.json"
+                bp.write_text(json.dumps(bad_doc), encoding="utf-8")
+                with self.assertRaises(ValueError, msg=f"Expected ValueError for case {idx}"):
+                    omlx_mk.load_mongrel_kv_profiles(bp, allowed_dir=page_dir, hmac_key=hmac_key)
+
+            dup_path = root / "dup_prof.json"
+            dup_path.write_text(
+                '{"a": {"model": "bolt", "page": "video_rules.mkkv"}, "a": {"model": "bolt", "page": "project_bg.mkkv"}}',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                omlx_mk.load_mongrel_kv_profiles(dup_path, allowed_dir=page_dir, hmac_key=hmac_key)
+
+            # 3. FastAPI route tests for aliases + X-Mongrel-KV-Page header + conflicts + fail-closed.
+            engine = _RecordingEngine(model, model_dir)
+            orig_get_engine = omlx_server.get_engine_for_model
+            orig_pool = omlx_server._server_state.engine_pool
+            orig_gs = omlx_server._server_state.global_settings
+            orig_hmac = omlx_server._server_state.mongrel_kv_hmac_key
+            orig_profiles = omlx_server._server_state.mongrel_kv_profiles
+            orig_api_key = omlx_server._server_state.api_key
+            orig_bind = omlx_server._server_state.bind_host
+
+            async def _fake_get_engine(model_id, lease=None):
+                resolved = omlx_server.resolve_model_id(model_id)
+                if resolved != "bolt":
+                    raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
+                if lease is not None:
+                    lease._resolved_model_id = resolved
+                return engine
+
+            pool = EnginePool()
+            pool._entries["bolt"] = EngineEntry(
+                model_id="bolt",
+                model_path=str(model_dir),
+                model_type="llm",
+                engine_type="batched",
+                estimated_size=0,
+                config_model_type="gemma4_text",
+                engine=engine,
+            )
+            gs = GlobalSettings(base_path=root / "omlx_home2")
+            gs.cache.mongrel_kv_dir = str(page_dir)
+            gs.auth.allow_unauthenticated_inference = True
+
+            omlx_server.get_engine_for_model = _fake_get_engine
+            omlx_server._server_state.engine_pool = pool
+            omlx_server._server_state.global_settings = gs
+            omlx_server._server_state.mongrel_kv_hmac_key = hmac_key
+            omlx_server._server_state.mongrel_kv_profiles = loaded_profiles
+            omlx_server._server_state.api_key = None
+            omlx_server._server_state.bind_host = "127.0.0.1"
+
+            try:
+                client = TestClient(omlx_server.app)
+
+                # /v1/models exposes valid virtual aliases alongside physical models, skips ghost/collision.
+                r_models = client.get("/v1/models")
+                self.assertEqual(r_models.status_code, 200, r_models.text)
+                model_ids = [m["id"] for m in r_models.json()["data"]]
+                self.assertIn("bolt", model_ids)
+                self.assertIn("gemma-video-agent", model_ids)
+                self.assertIn("gemma-comp-agent", model_ids)
+                self.assertNotIn("ghost-agent", model_ids)
+                self.assertEqual(model_ids.count("bolt"), 1)
+
+                r_single = client.get("/v1/models/gemma-video-agent")
+                self.assertEqual(r_single.status_code, 200, r_single.text)
+                self.assertEqual(r_single.json()["id"], "gemma-video-agent")
+
+                r_caps = client.get("/v1/mongrelkv/capabilities")
+                self.assertEqual(r_caps.status_code, 200, r_caps.text)
+                self.assertIn("bolt", r_caps.json()["models"])
+                caps_profiles = r_caps.json()["profiles"]
+                self.assertIn("gemma-video-agent", caps_profiles)
+                # Capabilities MUST filter hidden ghosts/collisions, honor ?model=, and NOT leak raw page filenames!
+                self.assertNotIn("ghost-agent", caps_profiles)
+                self.assertNotIn("bolt", caps_profiles)
+                self.assertNotIn("pages", caps_profiles["gemma-video-agent"])
+                self.assertEqual(caps_profiles["gemma-video-agent"]["page_count"], 2)
+
+                r_caps_filtered = client.get("/v1/mongrelkv/capabilities?model=unrelated-model")
+                self.assertEqual(r_caps_filtered.status_code, 200)
+                self.assertEqual(r_caps_filtered.json()["profiles"], {})
+                r_caps_match = client.get("/v1/mongrelkv/capabilities?model=gemma-video-agent")
+                self.assertEqual(r_caps_match.status_code, 200)
+                self.assertEqual(list(r_caps_match.json()["profiles"].keys()), ["gemma-video-agent"])
+
+                # Loaded hidden models and hidden helpers MUST NOT leak in /v1/mongrelkv/capabilities
+                # (neither unfiltered nor via ?model=).
+                from omlx.model_settings import ModelSettings, ModelSettingsManager
+
+                orig_sm = omlx_server._server_state.settings_manager
+                orig_hide_helpers = gs.model.hide_helper_models
+                orig_get_status = pool.get_status
+                try:
+                    sm_vis = ModelSettingsManager(base_path=Path(td) / "vis_settings")
+                    sm_vis.set_settings("bolt-hidden", ModelSettings(is_hidden=True))
+                    omlx_server._server_state.settings_manager = sm_vis
+                    gs.model.hide_helper_models = True
+                    pool._entries["bolt-hidden"] = SimpleNamespace(engine=engine)
+                    pool._entries["draft-helper"] = SimpleNamespace(engine=engine)
+                    pool.get_status = lambda: {
+                        "models": [
+                            {"id": "bolt", "model_type": "llm"},
+                            {"id": "bolt-hidden", "model_type": "llm"},
+                            {"id": "draft-helper", "model_type": "llm", "is_helper": True},
+                        ]
+                    }
+                    r_caps_vis = client.get("/v1/mongrelkv/capabilities")
+                    self.assertEqual(r_caps_vis.status_code, 200)
+                    self.assertIn("bolt", r_caps_vis.json()["models"])
+                    self.assertNotIn("bolt-hidden", r_caps_vis.json()["models"])
+                    self.assertNotIn("draft-helper", r_caps_vis.json()["models"])
+                    r_caps_hid = client.get("/v1/mongrelkv/capabilities?model=bolt-hidden")
+                    self.assertEqual(r_caps_hid.status_code, 200)
+                    self.assertEqual(r_caps_hid.json()["models"], {})
+                    r_caps_hlp = client.get("/v1/mongrelkv/capabilities?model=draft-helper")
+                    self.assertEqual(r_caps_hlp.status_code, 200)
+                    self.assertEqual(r_caps_hlp.json()["models"], {})
+                finally:
+                    pool._entries.pop("bolt-hidden", None)
+                    pool._entries.pop("draft-helper", None)
+                    pool.get_status = orig_get_status
+                    gs.model.hide_helper_models = orig_hide_helpers
+                    omlx_server._server_state.settings_manager = orig_sm
+
+                # Ghost alias MUST NOT resolve via _resolve_mongrel_kv_profile, and MUST fail closed
+                # (HTTP 404, NEVER falling back via model_fallback=True without page injection)!
+                self.assertIsNone(omlx_server._resolve_mongrel_kv_profile("ghost-agent"))
+                self.assertIsNotNone(omlx_server._get_unavailable_mongrel_kv_profile("ghost-agent"))
+                gs.model.model_fallback = True
+                orig_default_model = omlx_server._server_state.default_model
+                omlx_server._server_state.default_model = "bolt"
+                try:
+                    import asyncio as _asyncio
+
+                    with self.assertRaises(HTTPException) as cm_ghost:
+                        _asyncio.run(orig_get_engine("ghost-agent"))
+                    self.assertEqual(cm_ghost.exception.status_code, 404)
+                finally:
+                    gs.model.model_fallback = False
+                    omlx_server._server_state.default_model = orig_default_model
+                # Case-insensitive physical model collision MUST NOT shadow physical model!
+                omlx_server._server_state.mongrel_kv_profiles["BOLT"] = loaded_profiles["gemma-comp-agent"]
+                try:
+                    self.assertIsNone(omlx_server._resolve_mongrel_kv_profile("BOLT"))
+                finally:
+                    omlx_server._server_state.mongrel_kv_profiles.pop("BOLT", None)
+
+                # Physical "bolt" is NOT shadowed by colliding profile key "bolt".
+                r_phys = client.post(
+                    "/v1/chat/completions",
+                    json={
+                        "model": "bolt",
+                        "messages": [{"role": "user", "content": "plain request"}],
+                        "max_tokens": 4,
+                    },
+                )
+                self.assertEqual(r_phys.status_code, 200, r_phys.text)
+                self.assertNotIn("mongrel_kv", engine.calls[-1]["kwargs"])
+                self.assertFalse(engine.calls[-1]["kwargs"].get("bypass_prefix_cache", False))
+
+                # Virtual alias on /v1/chat/completions injects multi-page composition AND disables thinking
+                # even when engine._enable_thinking=True!
+                engine._enable_thinking = True
+                try:
+                    r_alias = client.post(
+                        "/v1/chat/completions",
+                        json={
+                            "model": "gemma-video-agent",
+                            "messages": [
+                                {"role": "system", "content": sys_prompt},
+                                {"role": "user", "content": "analyze scene"},
+                            ],
+                            "max_tokens": 4,
+                        },
+                    )
+                    self.assertEqual(r_alias.status_code, 200, r_alias.text)
+                    last_mk = engine.calls[-1]["kwargs"].get("mongrel_kv")
+                    self.assertIsNotNone(last_mk)
+                    self.assertTrue(last_mk.is_multi_page)
+                    self.assertEqual(last_mk.total_page_tokens, 7)
+                    self.assertEqual(
+                        engine.calls[-1]["kwargs"].get("chat_template_kwargs", {}).get("enable_thinking"),
+                        False,
+                    )
+
+                    # Explicit reasoning_effort="none" on disable_thinking=True profile MUST still force enable_thinking=False!
+                    r_eff_none = client.post(
+                        "/v1/chat/completions",
+                        json={
+                            "model": "gemma-video-agent",
+                            "messages": [
+                                {"role": "system", "content": sys_prompt},
+                                {"role": "user", "content": "analyze scene"},
+                            ],
+                            "reasoning_effort": "none",
+                            "max_tokens": 4,
+                        },
+                    )
+                    self.assertEqual(r_eff_none.status_code, 200, r_eff_none.text)
+                    self.assertEqual(
+                        engine.calls[-1]["kwargs"].get("chat_template_kwargs", {}).get("enable_thinking"),
+                        False,
+                    )
+
+                    # Explicit client thinking request STILL fails closed (HTTP 400) on profile alias!
+                    for bad_think in (
+                        {"enable_thinking": True},
+                        {"preserve_thinking": True},
+                        {"reasoning_effort": "high"},
+                        {"chat_template_kwargs": {"enable_thinking": True}},
+                    ):
+                        r_bt = client.post(
+                            "/v1/chat/completions",
+                            json={
+                                "model": "gemma-video-agent",
+                                "messages": [
+                                    {"role": "system", "content": sys_prompt},
+                                    {"role": "user", "content": "analyze scene"},
+                                ],
+                                "max_tokens": 4,
+                                **bad_think,
+                            },
+                        )
+                        self.assertEqual(r_bt.status_code, 400, f"Expected 400 for {bad_think}")
+
+                    # Anthropic /v1/messages with virtual alias works and enforces thinking guard!
+                    r_anth_alias = client.post(
+                        "/v1/messages",
+                        json={
+                            "model": "gemma-video-agent",
+                            "max_tokens": 4,
+                            "system": sys_prompt,
+                            "messages": [{"role": "user", "content": "analyze scene"}],
+                        },
+                    )
+                    self.assertEqual(r_anth_alias.status_code, 200, r_anth_alias.text)
+                    self.assertEqual(engine.calls[-1]["kwargs"]["mongrel_kv"].total_page_tokens, 7)
+
+                    r_anth_bt = client.post(
+                        "/v1/messages",
+                        json={
+                            "model": "gemma-video-agent",
+                            "max_tokens": 4,
+                            "system": sys_prompt,
+                            "thinking": {"type": "enabled", "budget_tokens": 64},
+                            "messages": [{"role": "user", "content": "analyze scene"}],
+                        },
+                    )
+                    self.assertEqual(r_anth_bt.status_code, 400)
+                finally:
+                    engine._enable_thinking = None
+
+                # Virtual alias on /v1/completions.
+                r_comp_alias = client.post(
+                    "/v1/completions",
+                    json={
+                        "model": "gemma-comp-agent",
+                        "prompt": "complete this",
+                        "max_tokens": 4,
+                    },
+                )
+                self.assertEqual(r_comp_alias.status_code, 200, r_comp_alias.text)
+                self.assertEqual(engine.calls[-1]["kwargs"]["mongrel_kv"].total_page_tokens, 3)
+
+                # X-Mongrel-KV-Page header: single-page and comma-separated multi-page!
+                r_hdr1 = client.post(
+                    "/v1/chat/completions",
+                    headers={"X-Mongrel-KV-Page": "video_rules.mkkv"},
+                    json={
+                        "model": "bolt",
+                        "messages": [
+                            {"role": "system", "content": sys_prompt},
+                            {"role": "user", "content": "hi"},
+                        ],
+                        "max_tokens": 4,
+                    },
+                )
+                self.assertEqual(r_hdr1.status_code, 200, r_hdr1.text)
+                self.assertEqual(engine.calls[-1]["kwargs"]["mongrel_kv"].total_page_tokens, 3)
+
+                r_hdr2 = client.post(
+                    "/v1/chat/completions",
+                    headers={"X-Mongrel-KV-Page": "video_rules.mkkv, project_bg.mkkv"},
+                    json={
+                        "model": "bolt",
+                        "messages": [
+                            {"role": "system", "content": sys_prompt},
+                            {"role": "user", "content": "hi"},
+                        ],
+                        "max_tokens": 4,
+                    },
+                )
+                self.assertEqual(r_hdr2.status_code, 200, r_hdr2.text)
+                self.assertTrue(engine.calls[-1]["kwargs"]["mongrel_kv"].is_multi_page)
+                self.assertEqual(engine.calls[-1]["kwargs"]["mongrel_kv"].total_page_tokens, 7)
+
+                r_hdr_comp = client.post(
+                    "/v1/completions",
+                    headers={"X-Mongrel-KV-Page": "comp_rules.mkkv"},
+                    json={"model": "bolt", "prompt": "hi there", "max_tokens": 4},
+                )
+                self.assertEqual(r_hdr_comp.status_code, 200, r_hdr_comp.text)
+
+                r_hdr_anth = client.post(
+                    "/v1/messages",
+                    headers={"X-Mongrel-KV-Page": "video_rules.mkkv, project_bg.mkkv"},
+                    json={
+                        "model": "bolt",
+                        "max_tokens": 4,
+                        "system": sys_prompt,
+                        "messages": [{"role": "user", "content": "hi"}],
+                    },
+                )
+                self.assertEqual(r_hdr_anth.status_code, 200, r_hdr_anth.text)
+                self.assertEqual(engine.calls[-1]["kwargs"]["mongrel_kv"].total_page_tokens, 7)
+
+                # Conflict rejections (HTTP 400): header+body, profile+body, profile+header.
+                r_c1 = client.post(
+                    "/v1/chat/completions",
+                    headers={"X-Mongrel-KV-Page": "video_rules.mkkv"},
+                    json={
+                        "model": "bolt",
+                        "messages": [
+                            {"role": "system", "content": sys_prompt},
+                            {"role": "user", "content": "hi"},
+                        ],
+                        "max_tokens": 4,
+                        "mongrel_kv": {"page": "video_rules.mkkv"},
+                    },
+                )
+                self.assertEqual(r_c1.status_code, 400)
+
+                r_c2 = client.post(
+                    "/v1/chat/completions",
+                    json={
+                        "model": "gemma-video-agent",
+                        "messages": [
+                            {"role": "system", "content": sys_prompt},
+                            {"role": "user", "content": "hi"},
+                        ],
+                        "max_tokens": 4,
+                        "mongrel_kv": {"page": "video_rules.mkkv"},
+                    },
+                )
+                self.assertEqual(r_c2.status_code, 400)
+
+                r_c3 = client.post(
+                    "/v1/chat/completions",
+                    headers={"X-Mongrel-KV-Page": "video_rules.mkkv"},
+                    json={
+                        "model": "gemma-video-agent",
+                        "messages": [
+                            {"role": "system", "content": sys_prompt},
+                            {"role": "user", "content": "hi"},
+                        ],
+                        "max_tokens": 4,
+                    },
+                )
+                self.assertEqual(r_c3.status_code, 400)
+
+                # Header path traversal, symlink, bad base_fingerprint, empty, >8 pages -> HTTP 400!
+                for bad_hdr in (
+                    "../outside.mkkv",
+                    "/etc/passwd",
+                    "sym_rules.mkkv",
+                    "bad_vo.mkkv",
+                    "",
+                    "video_rules.mkkv,,project_bg.mkkv",
+                    ",".join(["video_rules.mkkv"] * 9),
+                ):
+                    r_bh = client.post(
+                        "/v1/chat/completions",
+                        headers={"X-Mongrel-KV-Page": bad_hdr},
+                        json={
+                            "model": "bolt",
+                            "messages": [
+                                {"role": "system", "content": sys_prompt},
+                                {"role": "user", "content": "hi"},
+                            ],
+                            "max_tokens": 4,
+                        },
+                    )
+                    self.assertEqual(
+                        r_bh.status_code, 400, f"Expected 400 for header {bad_hdr!r}"
+                    )
+
+                # /v1/responses rejects BOTH X-Mongrel-KV-Page and virtual profile alias -> HTTP 400!
+                r_resp_hdr = client.post(
+                    "/v1/responses",
+                    headers={"X-Mongrel-KV-Page": "comp_rules.mkkv"},
+                    json={"model": "bolt", "input": "hello"},
+                )
+                self.assertEqual(r_resp_hdr.status_code, 400)
+
+                r_resp_alias = client.post(
+                    "/v1/responses",
+                    json={"model": "gemma-video-agent", "input": "hello"},
+                )
+                self.assertEqual(r_resp_alias.status_code, 400)
+
+                # Unconfigured (mongrel_kv_dir=None, profiles={}) leaves standard traffic untouched
+                # and rejects X-Mongrel-KV-Page with HTTP 400.
+                gs.cache.mongrel_kv_dir = None
+                omlx_server._server_state.mongrel_kv_profiles = {}
+                r_plain = client.post(
+                    "/v1/chat/completions",
+                    json={
+                        "model": "bolt",
+                        "messages": [{"role": "user", "content": "hello"}],
+                        "max_tokens": 4,
+                    },
+                )
+                self.assertEqual(r_plain.status_code, 200)
+                self.assertNotIn("mongrel_kv", engine.calls[-1]["kwargs"])
+
+                r_hdr_off = client.post(
+                    "/v1/chat/completions",
+                    headers={"X-Mongrel-KV-Page": "video_rules.mkkv"},
+                    json={
+                        "model": "bolt",
+                        "messages": [{"role": "user", "content": "hello"}],
+                        "max_tokens": 4,
+                    },
+                )
+                self.assertEqual(r_hdr_off.status_code, 400)
+            finally:
+                omlx_server.get_engine_for_model = orig_get_engine
+                omlx_server._server_state.engine_pool = orig_pool
+                omlx_server._server_state.global_settings = orig_gs
+                omlx_server._server_state.mongrel_kv_hmac_key = orig_hmac
+                omlx_server._server_state.mongrel_kv_profiles = orig_profiles
+                omlx_server._server_state.api_key = orig_api_key
+                omlx_server._server_state.bind_host = orig_bind
+
+    def test_feature3_deepseek_mla_scope9_extract_hydrate_fwht_multipage_and_cli(
+        self,
+    ) -> None:
+        """Feature 3: DeepSeek MLA scope_id=9 (512+64=576d) extract, hydrate, FWHT, RoPE, multi-page."""
+        import importlib.util
+
+        from mlx_lm.models import deepseek_v3
+        from mlx_lm.models.cache import make_prompt_cache
+
+        from omlx.api.shared_models import MongrelKVPageSpec
+
+        mx.random.seed(909)
+        mla_args = deepseek_v3.ModelArgs(
+            model_type="deepseek_v3",
+            vocab_size=128,
+            hidden_size=128,
+            intermediate_size=128,
+            moe_intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+            n_shared_experts=1,
+            n_routed_experts=4,
+            routed_scaling_factor=1.0,
+            kv_lora_rank=512,
+            q_lora_rank=64,
+            qk_rope_head_dim=64,
+            v_head_dim=64,
+            qk_nope_head_dim=64,
+            topk_method="noaux_tc",
+            scoring_func="sigmoid",
+            norm_topk_prob=True,
+            n_group=1,
+            topk_group=1,
+            num_experts_per_tok=2,
+            first_k_dense_replace=2,
+            max_position_embeddings=256,
+            rms_norm_eps=1e-6,
+            rope_theta=10000.0,
+            rope_scaling=None,
+            attention_bias=False,
+        )
+        mla_model = deepseek_v3.Model(mla_args)
+
+        # 1. Dynamic capability discovery.
+        caps = omlx_mk.describe_omlx_mongrelkv_capabilities(mla_model)
+        self.assertEqual(caps.arch_family, "deepseek_mla")
+        self.assertTrue(caps.supports_mkkv)
+        self.assertTrue(caps.supports_inject)
+        self.assertTrue(caps.supports_extract)
+        self.assertEqual(caps.mla_layers, (0, 1))
+        self.assertEqual(caps.supported_mkkv_scopes, ("generic_mla",))
+
+        doc_a = [2, 5, 6, 7, 8, 9, 10, 11]  # N1 = 8
+        doc_b = [2, 20, 21, 22, 23, 24]  # N2 = 6
+        query = [2, 30, 31, 32, 33, 34]
+
+        ref_cache_a = make_prompt_cache(mla_model)
+        _ = mla_model(mx.array([doc_a], dtype=mx.int32), cache=ref_cache_a)
+        mx.eval([c.state for c in ref_cache_a])
+        ref_a_ckv = [np.asarray(c.keys[:, :, : len(doc_a), :], dtype=np.float32) for c in ref_cache_a]
+        ref_a_kpe = [np.asarray(c.values[:, :, : len(doc_a), :], dtype=np.float32) for c in ref_cache_a]
+        ref_cont_logits = mla_model(mx.array([query], dtype=mx.int32), cache=ref_cache_a)
+        mx.eval(ref_cont_logits)
+        ref_cont_np = np.asarray(ref_cont_logits, dtype=np.float32)
+
+        # Re-capture fresh doc_a and doc_b caches for extraction.
+        cap_a = make_prompt_cache(mla_model)
+        _ = mla_model(mx.array([doc_a], dtype=mx.int32), cache=cap_a)
+        mx.eval([c.state for c in cap_a])
+        cap_b = make_prompt_cache(mla_model)
+        _ = mla_model(mx.array([doc_b], dtype=mx.int32), cache=cap_b)
+        mx.eval([c.state for c in cap_b])
+
+        # Load examples/create_mongrelkv_page.py helper for canonical manifest + CLI check.
+        script_path = Path(__file__).resolve().parents[1] / "examples" / "create_mongrelkv_page.py"
+        spec = importlib.util.spec_from_file_location("create_mongrelkv_page", script_path)
+        assert spec is not None and spec.loader is not None
+        page_cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(page_cli)
+        cli_parsed = page_cli.build_arg_parser().parse_args(
+            [
+                "--model",
+                "/tmp/m",
+                "--out-dir",
+                "/tmp/o",
+                "--text",
+                "hi",
+                "--scope",
+                "generic_mla",
+                "--quant",
+                "mla_int4_g32_fwht_b512",
+            ]
+        )
+        self.assertEqual(cli_parsed.scope, "generic_mla")
+        self.assertEqual(cli_parsed.quant, "mla_int4_g32_fwht_b512")
+
+        # 2. Extract -> save .mkkv/.raw/.manifest.json -> reload -> hydrate at pos_offset=0 & pos_offset=4.
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td)
+            pcache = omlx_mk.MongrelKVPageCache()
+            quant_cases = [
+                ("bf16", 2, KvQuantKind.BF16, False, 0.999999),
+                ("int8", 2, KvQuantKind.INT8_G32, False, 0.999),
+                ("int4", 2, KvQuantKind.INT4_G32, False, 0.98),
+                ("fwht_b512", 2, KvQuantKind.MLA_INT4_G32_FWHT_B512, False, 0.985),
+                ("fwht_b512_q8last", 2, KvQuantKind.MLA_INT4_G32_FWHT_B512, True, 0.985),
+            ]
+            # Full power-of-2 MLA_INT4_G32_FWHT (6) MUST fail closed on 576d (non-pow2).
+            with self.assertRaises(omlx_mk.MongrelKVValidationError):
+                omlx_mk.extract_omlx_mkkv_page(
+                    mla_model,
+                    cap_a,
+                    version=2,
+                    scope="generic_mla",
+                    quant=KvQuantKind.MLA_INT4_G32_FWHT,
+                    last_layer_q8=False,
+                )
+            for tag, ver, qkind, last_q8, min_cos in quant_cases:
+                blob = omlx_mk.extract_omlx_mkkv_page(
+                    mla_model,
+                    cap_a,
+                    version=ver,
+                    scope="generic_mla",
+                    quant=qkind,
+                    last_layer_q8=last_q8,
+                )
+                parsed_meta = parse_mkkv(blob, decode_tensors=False)
+                self.assertEqual(parsed_meta.scope, "generic_mla")
+                self.assertTrue(parsed_meta.is_mla)
+                self.assertEqual(parsed_meta.n_kv_heads, 1)
+                self.assertEqual([lv.head_dim for lv in parsed_meta.layers], [576, 576])
+                self.assertTrue(
+                    all(
+                        (lv.v_data is None or len(lv.v_data) == 0) and lv.v is None
+                        for lv in parsed_meta.layers
+                    )
+                )
+                self.assertFalse(omlx_mk.is_complete_pure_gqa_mongrelkv(mla_model, parsed_meta))
+
+                raw_b = f"mla-{tag}".encode()
+                (pdir / f"{tag}.raw").write_bytes(raw_b)
+                (pdir / f"{tag}.mkkv").write_bytes(blob)
+                man = page_cli.build_canonical_manifest(
+                    raw_bytes=raw_b,
+                    mkkv_bytes=blob,
+                    payload_reference=f"{tag}.mkkv",
+                    token_ids=doc_a,
+                    mla_split=(512, 64),
+                )
+                self.assertEqual(man["position_contract"], "engine_post_rope:mla_512_64")
+                (pdir / f"{tag}.manifest.json").write_text(json.dumps(man), encoding="utf-8")
+
+                # 2a. pos_offset = 0
+                prep0 = prepare_mongrelkv_injection(
+                    MongrelKVRequestOptions(page=f"{tag}.mkkv", pos_offset=0),
+                    allowed_dir=pdir,
+                    model=mla_model,
+                    model_key="deepseek-mla-test",
+                    num_prompt_tokens=len(query),
+                    page_cache=pcache,
+                )
+                self.assertFalse(prep0.is_pure_gqa)
+                hc0, rem0, cached0, sum0 = hydrate_omlx_prompt_cache(
+                    mla_model, query, prep0, page_cache=pcache
+                )
+                self.assertEqual(rem0, query)
+                self.assertEqual(cached0, len(doc_a))
+                self.assertEqual(sum0.populated_layers, (0, 1))
+                for lid in (0, 1):
+                    got_ckv = np.asarray(hc0[lid].keys[:, :, : len(doc_a), :], dtype=np.float32)
+                    got_kpe = np.asarray(hc0[lid].values[:, :, : len(doc_a), :], dtype=np.float32)
+                    if qkind == KvQuantKind.BF16:
+                        ref_bf16_c = np.asarray(
+                            mx.array(ref_a_ckv[lid], dtype=mx.bfloat16).astype(mx.float32),
+                            dtype=np.float32,
+                        )
+                        ref_bf16_p = np.asarray(
+                            mx.array(ref_a_kpe[lid], dtype=mx.bfloat16).astype(mx.float32),
+                            dtype=np.float32,
+                        )
+                        np.testing.assert_array_equal(got_ckv, ref_bf16_c)
+                        np.testing.assert_array_equal(got_kpe, ref_bf16_p)
+                    else:
+                        self.assertGreater(_cosine(got_ckv, ref_a_ckv[lid]), min_cos, f"{tag} L{lid} c_kv")
+                        self.assertGreater(_cosine(got_kpe, ref_a_kpe[lid]), min_cos, f"{tag} L{lid} k_pe")
+
+                cont_lg = mla_model(mx.array([query], dtype=mx.int32), cache=hc0)
+                mx.eval(cont_lg)
+                self.assertGreater(
+                    _cosine(np.asarray(cont_lg, dtype=np.float32), ref_cont_np),
+                    min_cos,
+                    f"{tag} continuation logits",
+                )
+
+                # 2b. pos_offset = 4: c_kv stays UNROTATED, ONLY 64d k_pe tail is RoPE-rebased by +4!
+                prep4 = prepare_mongrelkv_injection(
+                    MongrelKVRequestOptions(page=f"{tag}.mkkv", pos_offset=4),
+                    allowed_dir=pdir,
+                    model=mla_model,
+                    model_key="deepseek-mla-test",
+                    num_prompt_tokens=len(query),
+                    page_cache=pcache,
+                )
+                hc4, rem4, cached4, _ = hydrate_omlx_prompt_cache(
+                    mla_model, query, prep4, page_cache=pcache
+                )
+                self.assertEqual(rem4, query[4:])
+                self.assertEqual(cached4, 4 + len(doc_a))
+                for lid in (0, 1):
+                    got_ckv4 = np.asarray(
+                        hc4[lid].keys[:, :, 4 : 4 + len(doc_a), :], dtype=np.float32
+                    )
+                    got_kpe4 = np.asarray(
+                        hc4[lid].values[:, :, 4 : 4 + len(doc_a), :], dtype=np.float32
+                    )
+                    rope_mod = mla_model.model.layers[lid].self_attn.rope
+                    exp_kpe4 = np.concatenate(
+                        [
+                            np.asarray(
+                                rope_mod(mx.array(ref_a_kpe[lid][:, :, t : t + 1, :]), offset=4),
+                                dtype=np.float32,
+                            )
+                            for t in range(len(doc_a))
+                        ],
+                        axis=2,
+                    )
+                    if qkind == KvQuantKind.BF16:
+                        ref_bf16_c = np.asarray(
+                            mx.array(ref_a_ckv[lid], dtype=mx.bfloat16).astype(mx.float32),
+                            dtype=np.float32,
+                        )
+                        np.testing.assert_array_equal(got_ckv4, ref_bf16_c)
+                        self.assertLess(float(np.max(np.abs(got_kpe4 - exp_kpe4))), 5e-2)
+                        self.assertGreater(_cosine(got_kpe4, exp_kpe4), 0.9999)
+                    else:
+                        self.assertGreater(_cosine(got_ckv4, ref_a_ckv[lid]), min_cos)
+                        self.assertGreater(_cosine(got_kpe4, exp_kpe4), min_cos)
+
+            # 3. Multi-page MLA composition (bf16 + fwht_b512 auto-chained at 0 and N1).
+            blob_b = omlx_mk.extract_omlx_mkkv_page(
+                mla_model,
+                cap_b,
+                version=2,
+                scope="generic_mla",
+                quant=KvQuantKind.MLA_INT4_G32_FWHT_B512,
+                last_layer_q8=False,
+            )
+            raw_doc_b = b"doc-b-fwht-raw"
+            (pdir / "doc_b_fwht.mkkv").write_bytes(blob_b)
+            (pdir / "doc_b_fwht.raw").write_bytes(raw_doc_b)
+            man_b = page_cli.build_canonical_manifest(
+                raw_bytes=raw_doc_b,
+                mkkv_bytes=blob_b,
+                payload_reference="doc_b_fwht.mkkv",
+                token_ids=doc_b,
+                mla_split=(512, 64),
+            )
+            (pdir / "doc_b_fwht.manifest.json").write_text(json.dumps(man_b), encoding="utf-8")
+            # Mixing a manifested scoped page with an unmanifested page MUST fail closed!
+            (pdir / "doc_b_unscoped.mkkv").write_bytes(blob_b)
+            with self.assertRaises(InvalidRequestError):
+                prepare_mongrelkv_injection(
+                    MongrelKVRequestOptions(
+                        pages=[
+                            MongrelKVPageSpec(page="bf16.mkkv"),
+                            MongrelKVPageSpec(page="doc_b_unscoped.mkkv"),
+                        ]
+                    ),
+                    allowed_dir=pdir,
+                    model=mla_model,
+                    model_key="deepseek-mla-test",
+                    num_prompt_tokens=len(query),
+                    page_cache=pcache,
+                )
+            prep_mla_multi = prepare_mongrelkv_injection(
+                MongrelKVRequestOptions(
+                    pages=[
+                        MongrelKVPageSpec(page="bf16.mkkv"),
+                        MongrelKVPageSpec(page="doc_b_fwht.mkkv"),
+                    ]
+                ),
+                allowed_dir=pdir,
+                model=mla_model,
+                model_key="deepseek-mla-test",
+                num_prompt_tokens=len(query),
+                page_cache=pcache,
+            )
+            self.assertEqual(prep_mla_multi.total_page_tokens, len(doc_a) + len(doc_b))
+            hcm, rem_m, cached_m, sum_m = hydrate_omlx_prompt_cache(
+                mla_model, query, prep_mla_multi, page_cache=pcache
+            )
+            self.assertEqual(rem_m, query)
+            self.assertEqual(cached_m, len(doc_a) + len(doc_b))
+            self.assertEqual(sum_m.extra_metadata["page_deltas"], [0, len(doc_a)])
+            self.assertEqual(hcm[0].offset, len(doc_a) + len(doc_b))
+            self.assertEqual(hcm[1].offset, len(doc_a) + len(doc_b))
+            lg_m = mla_model(mx.array([query], dtype=mx.int32), cache=hcm)
+            mx.eval(lg_m)
+            self.assertTrue(bool(mx.all(mx.isfinite(lg_m)).item()))
+
+            # 3b. Power-of-2 MLA (448+64=512d) exercises full MLA_INT4_G32_FWHT (6) end-to-end.
+            mla_512_args = deepseek_v3.ModelArgs(
+                model_type="deepseek_v3",
+                vocab_size=128,
+                hidden_size=128,
+                intermediate_size=128,
+                moe_intermediate_size=64,
+                num_hidden_layers=1,
+                num_attention_heads=4,
+                num_key_value_heads=4,
+                n_shared_experts=1,
+                n_routed_experts=4,
+                routed_scaling_factor=1.0,
+                kv_lora_rank=448,
+                q_lora_rank=64,
+                qk_rope_head_dim=64,
+                v_head_dim=64,
+                qk_nope_head_dim=64,
+                topk_method="noaux_tc",
+                scoring_func="sigmoid",
+                norm_topk_prob=True,
+                n_group=1,
+                topk_group=1,
+                num_experts_per_tok=2,
+                first_k_dense_replace=1,
+                max_position_embeddings=256,
+                rms_norm_eps=1e-6,
+                rope_theta=10000.0,
+                rope_scaling=None,
+                attention_bias=False,
+            )
+            mla_512 = deepseek_v3.Model(mla_512_args)
+            c512 = make_prompt_cache(mla_512)
+            _ = mla_512(mx.array([doc_a], dtype=mx.int32), cache=c512)
+            mx.eval([c.state for c in c512])
+            ref512_c = np.asarray(c512[0].keys[:, :, : len(doc_a), :], dtype=np.float32)
+            ref512_p = np.asarray(c512[0].values[:, :, : len(doc_a), :], dtype=np.float32)
+            b512 = omlx_mk.extract_omlx_mkkv_page(
+                mla_512,
+                c512,
+                version=2,
+                scope="generic_mla",
+                quant=KvQuantKind.MLA_INT4_G32_FWHT,
+                last_layer_q8=False,
+            )
+            (pdir / "mla512_fwht.mkkv").write_bytes(b512)
+            raw512 = b"mla512-raw"
+            (pdir / "mla512_fwht.raw").write_bytes(raw512)
+            man512 = page_cli.build_canonical_manifest(
+                raw_bytes=raw512,
+                mkkv_bytes=b512,
+                payload_reference="mla512_fwht.mkkv",
+                token_ids=doc_a,
+                mla_split=(448, 64),
+            )
+            self.assertEqual(man512["position_contract"], "engine_post_rope:mla_448_64")
+            (pdir / "mla512_fwht.manifest.json").write_text(json.dumps(man512), encoding="utf-8")
+            prep512 = prepare_mongrelkv_injection(
+                MongrelKVRequestOptions(page="mla512_fwht.mkkv", pos_offset=0),
+                allowed_dir=pdir,
+                model=mla_512,
+                model_key="deepseek-mla-512",
+                num_prompt_tokens=len(query),
+                page_cache=pcache,
+            )
+            h512, _, cached512, _ = hydrate_omlx_prompt_cache(
+                mla_512, query, prep512, page_cache=pcache
+            )
+            self.assertEqual(cached512, len(doc_a))
+            self.assertGreater(
+                _cosine(
+                    np.asarray(h512[0].keys[:, :, : len(doc_a), :], dtype=np.float32),
+                    ref512_c,
+                ),
+                0.985,
+            )
+            self.assertGreater(
+                _cosine(
+                    np.asarray(h512[0].values[:, :, : len(doc_a), :], dtype=np.float32),
+                    ref512_p,
+                ),
+                0.985,
+            )
+
+            # 3c. Cross-split 512+64 vs 448+128 AND untagged 576d BF16 AND malformed mla_* MUST fail closed!
+            mla_448_128 = deepseek_v3.Model(
+                deepseek_v3.ModelArgs(
+                    model_type="deepseek_v3",
+                    vocab_size=128,
+                    hidden_size=128,
+                    intermediate_size=128,
+                    moe_intermediate_size=64,
+                    num_hidden_layers=2,
+                    num_attention_heads=4,
+                    num_key_value_heads=4,
+                    n_shared_experts=1,
+                    n_routed_experts=4,
+                    routed_scaling_factor=1.0,
+                    kv_lora_rank=448,
+                    q_lora_rank=64,
+                    qk_rope_head_dim=128,
+                    v_head_dim=64,
+                    qk_nope_head_dim=64,
+                    topk_method="noaux_tc",
+                    scoring_func="sigmoid",
+                    norm_topk_prob=True,
+                    n_group=1,
+                    topk_group=1,
+                    num_experts_per_tok=2,
+                    first_k_dense_replace=2,
+                    max_position_embeddings=256,
+                    rms_norm_eps=1e-6,
+                    rope_theta=10000.0,
+                    rope_scaling=None,
+                    attention_bias=False,
+                )
+            )
+            with self.assertRaises(InvalidRequestError):
+                prepare_mongrelkv_injection(
+                    MongrelKVRequestOptions(page="bf16.mkkv", pos_offset=0),
+                    allowed_dir=pdir,
+                    model=mla_448_128,
+                    model_key="deepseek-448-128",
+                    num_prompt_tokens=len(query),
+                    page_cache=pcache,
+                )
+            c448 = make_prompt_cache(mla_448_128)
+            _ = mla_448_128(mx.array([doc_a], dtype=mx.int32), cache=c448)
+            mx.eval([c.state for c in c448])
+            # Untagged 576d BF16 from 448+128 MUST fail closed on 512+64 model!
+            untagged_448_blob = omlx_mk.extract_omlx_mkkv_page(
+                mla_448_128,
+                c448,
+                version=2,
+                scope="generic_mla",
+                quant=KvQuantKind.BF16,
+                last_layer_q8=False,
+            )
+            (pdir / "untagged_448.mkkv").write_bytes(untagged_448_blob)
+            with self.assertRaises(InvalidRequestError):
+                prepare_mongrelkv_injection(
+                    MongrelKVRequestOptions(page="untagged_448.mkkv", pos_offset=0),
+                    allowed_dir=pdir,
+                    model=mla_model,
+                    model_key="deepseek-reject-untagged",
+                    num_prompt_tokens=len(query),
+                    page_cache=pcache,
+                )
+            # Hybrid MLA + GDN model MUST fail closed on generic_mla page!
+            hybrid_mla = SimpleNamespace(
+                model_type="hybrid_mla_gdn",
+                layers=[
+                    mla_model.model.layers[0],
+                    SimpleNamespace(layer_type="linear_attention", linear_attn=object()),
+                ],
+                args=SimpleNamespace(model_type="hybrid_mla_gdn"),
+            )
+            with self.assertRaises(InvalidRequestError):
+                prepare_mongrelkv_injection(
+                    MongrelKVRequestOptions(page="bf16.mkkv", pos_offset=0),
+                    allowed_dir=pdir,
+                    model=hybrid_mla,
+                    model_key="hybrid-mla-reject",
+                    num_prompt_tokens=len(query),
+                    page_cache=pcache,
+                )
+            # Single-page peak estimate accounts for staged/LRU copy + 256-token KVCache block rounding;
+            # multi-page adds 2x staged+concat copy + 256-token KVCache block rounding; raw_blob cap bounds idx=0!
+            prep_single_est = prepare_mongrelkv_injection(
+                MongrelKVRequestOptions(page="bf16.mkkv", pos_offset=0),
+                allowed_dir=pdir,
+                model=mla_model,
+                model_key="deepseek-mla-est",
+                num_prompt_tokens=len(query),
+                page_cache=pcache,
+            )
+            single_est = omlx_mk.estimate_mongrelkv_resident_bytes(
+                prep_single_est, mla_model
+            )
+            multi_est = omlx_mk.estimate_mongrelkv_resident_bytes(prep_mla_multi, mla_model)
+            per_tok_mla = 2 * 1 * 576 * 4  # 2 layers, 1 kv head, 576d, float32 model
+            self.assertGreaterEqual(single_est, (len(doc_a) + 256) * per_tok_mla)
+            self.assertGreaterEqual(
+                multi_est, (2 * (len(doc_a) + len(doc_b)) + 256) * per_tok_mla
+            )
+            self.assertGreater(multi_est, single_est)
+            orig_raw_cap = omlx_mk.MAX_INLINE_PREPARED_RAW_BYTES
+            omlx_mk.MAX_INLINE_PREPARED_RAW_BYTES = 16
+            try:
+                prep_capped = prepare_mongrelkv_injection(
+                    MongrelKVRequestOptions(page="bf16.mkkv", pos_offset=0),
+                    allowed_dir=pdir,
+                    model=mla_model,
+                    model_key="deepseek-raw-cap",
+                    num_prompt_tokens=len(query),
+                    page_cache=omlx_mk.MongrelKVPageCache(),
+                )
+                self.assertIsNone(prep_capped.raw_blob)
+                self.assertIsNotNone(prep_capped.raw_blob_loader)
+                # Metadata-only page in digest cache MUST strip memoryview references to raw_blob!
+                self.assertIsNone(prep_capped.page.layers[0].k_data)
+            finally:
+                omlx_mk.MAX_INLINE_PREPARED_RAW_BYTES = orig_raw_cap
+            # Conflicting & oversized MLA split declarations MUST raise MongrelKVCompatibilityError!
+            for bad_pc in (
+                "engine_post_rope:mla_480_96:mla_512_64",
+                f"engine_post_rope:mla_{'9' * 4301}_64",
+            ):
+                with self.assertRaises(MongrelKVCompatibilityError):
+                    omlx_mk._parse_manifest_mla_split({"position_contract": bad_pc})
+            # DeepSeek-V4.1 non-compressor attention (no n_kv_heads) MUST NOT advertise CHSP!
+            v41_stub = SimpleNamespace(
+                model_type="deepseek_v41",
+                layers=[SimpleNamespace(self_attn=SimpleNamespace(q_proj=object(), o_proj=object()))],
+                args=SimpleNamespace(model_type="deepseek_v41"),
+            )
+            v41_caps = omlx_mk.describe_omlx_mongrelkv_capabilities(v41_stub)
+            self.assertEqual(v41_caps.arch_family, "unsupported")
+            self.assertFalse(v41_caps.supports_chsp)
+
+            with self.assertRaises(MongrelKVCompatibilityError):
+                omlx_mk.extract_omlx_mkkv_page(
+                    mla_448_128,
+                    c448,
+                    version=2,
+                    scope="generic_mla",
+                    quant=KvQuantKind.MLA_INT4_G32_FWHT_B512,
+                    last_layer_q8=False,
+                )
+
+            # 3d. gpt-oss attention with `sinks` stays classified as full_attention (no regression).
+            oss_stub = SimpleNamespace(
+                model_type="gpt_oss",
+                layers=[
+                    SimpleNamespace(
+                        self_attn=SimpleNamespace(
+                            n_kv_heads=2, head_dim=64, sinks=mx.zeros((4,))
+                        )
+                    )
+                ],
+                args=SimpleNamespace(model_type="gpt_oss"),
+            )
+            oss_caps = omlx_mk.describe_omlx_mongrelkv_capabilities(oss_stub)
+            self.assertTrue(oss_caps.supports_mkkv)
+            self.assertEqual(oss_caps.global_layers, (0,))
+
+            # 4. Cross-architecture fail-closed guards.
+            bolt_model = _make_bolt_gemma4_model()
+            with self.assertRaises(InvalidRequestError):
+                prepare_mongrelkv_injection(
+                    MongrelKVRequestOptions(page="bf16.mkkv"),
+                    allowed_dir=pdir,
+                    model=bolt_model,
+                    model_key="bolt-reject-mla",
+                    num_prompt_tokens=4,
+                    page_cache=pcache,
+                )
+            (pdir / "bolt_page.mkkv").write_bytes(_capture_bolt_mkkv_v2(bolt_model, [10, 11, 12]))
+            with self.assertRaises(InvalidRequestError):
+                prepare_mongrelkv_injection(
+                    MongrelKVRequestOptions(page="bolt_page.mkkv"),
+                    allowed_dir=pdir,
+                    model=mla_model,
+                    model_key="mla-reject-bolt",
+                    num_prompt_tokens=4,
+                    page_cache=pcache,
+                )
+
+            # 5. Round 4 regressions:
+            # 5a. _strip_page_blob_views works on frozen MKKV, MHSP, and CHSP dataclasses without FrozenInstanceError.
+            from mongrelkv.chsp import CascadeAttnLayer, CascadeMambaLayer, CascadeStatePage
+            from mongrelkv.mhsp import Qwen4GdnState, Qwen4LayerRow, Qwen4LayerState, Qwen4StatePage
+
+            raw_mkkv_meta = omlx_mk.parse_mongrelkv_page_metadata(
+                (pdir / "bf16.mkkv").read_bytes(), strict_bolt_geometry=False
+            )
+            self.assertIsNotNone(raw_mkkv_meta.layers[0].k_data)
+            stripped_mkkv = omlx_mk._strip_page_blob_views(raw_mkkv_meta)
+            self.assertIsNone(stripped_mkkv.layers[0].k_data)
+            self.assertIsNone(stripped_mkkv.layers[0].v_data)
+            mhsp_stub = Qwen4StatePage(
+                envelope=SimpleNamespace(),
+                header=SimpleNamespace(),
+                layers=(
+                    Qwen4LayerState(
+                        row=Qwen4LayerRow(0, 1, 0, 1, 0),
+                        k_bytes=b"1234",
+                        v_bytes=b"5678",
+                        gdn=Qwen4GdnState(conv_state=None, state=None, raw_state_bytes=b"9999"),
+                    ),
+                ),
+                ple_conv=np.empty((0,), dtype=np.float32),
+                tok_hist=np.empty((0,), dtype=np.int32),
+                last_h_nextn=np.empty((0,), dtype=np.float32),
+                tensors_decoded=False,
+            )
+            stripped_mhsp = omlx_mk._strip_page_blob_views(mhsp_stub)
+            self.assertIsNone(stripped_mhsp.layers[0].k_bytes)
+            self.assertIsNone(stripped_mhsp.layers[0].v_bytes)
+            self.assertIsNone(stripped_mhsp.layers[0].gdn.raw_state_bytes)
+            chsp_stub = CascadeStatePage(
+                envelope=SimpleNamespace(),
+                header=SimpleNamespace(),
+                mamba_layers=(
+                    CascadeMambaLayer(
+                        conv_state=np.empty((0,), dtype=np.float32),
+                        ssm_state=None,
+                        raw_state_bytes=b"abcd",
+                    ),
+                ),
+                attn_layers=(CascadeAttnLayer(k_bytes=b"1234", v_bytes=b"5678"),),
+                last_hidden=np.empty((0,), dtype=np.float32),
+                tensors_decoded=False,
+            )
+            stripped_chsp = omlx_mk._strip_page_blob_views(chsp_stub)
+            self.assertEqual(stripped_chsp.attn_layers[0].k_bytes, b"")
+            self.assertEqual(stripped_chsp.attn_layers[0].v_bytes, b"")
+            self.assertIsNone(stripped_chsp.mamba_layers[0].raw_state_bytes)
+
+            # 5b. Multi-page meta_per_page_cap clamps safely to _MAX_CONFIGURABLE_BYTE_LIMIT
+            #     when 16 * eff_max_blob exceeds the configurable hard ceiling.
+            from mongrelkv import security as _mk_sec
+
+            old_blob_env = os.environ.get("MONGRELKV_MAX_BLOB_BYTES")
+            old_hard_cap = _mk_sec._MAX_CONFIGURABLE_BYTE_LIMIT
+            os.environ["MONGRELKV_MAX_BLOB_BYTES"] = str(64 * 1024 * 1024)
+            _mk_sec._MAX_CONFIGURABLE_BYTE_LIMIT = 512 * 1024 * 1024
+            try:
+                prep_huge_env = prepare_mongrelkv_injection(
+                    MongrelKVRequestOptions(
+                        pages=[
+                            MongrelKVPageSpec(page="bf16.mkkv", pos_offset=0),
+                            MongrelKVPageSpec(page="doc_b_fwht.mkkv"),
+                        ]
+                    ),
+                    allowed_dir=pdir,
+                    model=mla_model,
+                    model_key="deepseek-huge-blob-env",
+                    num_prompt_tokens=len(query),
+                    page_cache=omlx_mk.MongrelKVPageCache(),
+                    max_decoded_bytes=128 * 1024 * 1024,
+                )
+                self.assertEqual(prep_huge_env.total_page_tokens, len(doc_a) + len(doc_b))
+            finally:
+                _mk_sec._MAX_CONFIGURABLE_BYTE_LIMIT = old_hard_cap
+                if old_blob_env is None:
+                    os.environ.pop("MONGRELKV_MAX_BLOB_BYTES", None)
+                else:
+                    os.environ["MONGRELKV_MAX_BLOB_BYTES"] = old_blob_env
+
+            # 5c. Round 5 P2: cross-tenant pages MUST fail closed during Pydantic schema validation
+            #     and profile startup loading (even when top-level tenant_id is omitted).
+            from pydantic import ValidationError as _PydanticValidationError
+
+            with self.assertRaises(_PydanticValidationError):
+                MongrelKVRequestOptions(
+                    pages=[
+                        MongrelKVPageSpec(page="bf16.mkkv", tenant_id="tenant-a"),
+                        MongrelKVPageSpec(page="doc_b_fwht.mkkv", tenant_id="tenant-b"),
+                    ]
+                )
+            bad_tenant_prof = pdir / "bad_tenant_profiles.json"
+            bad_tenant_prof.write_text(
+                json.dumps(
+                    {
+                        "cross-tenant-agent": {
+                            "model": "deepseek-mla",
+                            "pages": [
+                                {"page": "bf16.mkkv", "tenant_id": "tenant-a"},
+                                {"page": "doc_b_fwht.mkkv", "tenant_id": "tenant-b"},
+                            ],
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                omlx_mk.load_mongrel_kv_profiles(bad_tenant_prof, allowed_dir=pdir)
+
+            # 5d. Round 6 P2: hybrid INT8_G32 resident-memory estimator MUST account for
+            #     >= 4x FP32 expansion (128/34 ~= 3.76x), never underestimating at 2x!
+            c_est_model = _make_cascade_nemotron_model()
+            chsp_q8_blob = _capture_cascade_chsp(
+                c_est_model, [2, 3, 4], HybridRecurrentQuant.INT8_G32
+            )
+            (pdir / "c_est_q8.chsp").write_bytes(chsp_q8_blob)
+            prep_chsp_q8 = prepare_mongrelkv_injection(
+                MongrelKVRequestOptions(page="c_est_q8.chsp"),
+                allowed_dir=pdir,
+                model=c_est_model,
+                model_key="cascade-est-q8",
+                num_prompt_tokens=4,
+                page_cache=omlx_mk.MongrelKVPageCache(),
+            )
+            est_chsp_bytes = omlx_mk.estimate_mongrelkv_resident_bytes(
+                prep_chsp_q8, c_est_model
+            )
+            self.assertGreaterEqual(est_chsp_bytes, len(chsp_q8_blob) * 4)
+
+    def test_stat_verified_hydrated_first_fast_path_toctou_and_invalidation(
+        self,
+    ) -> None:
+        """Audit #3411 parity: TOCTOU-safe stat-verified hydrated-first fast path in oMLX.
+
+        Verifies:
+        - Cold load populates blob-free path_meta_cache; repeated prepare BEFORE hydration
+          still reads/hashes (hydrated-first gating, zero premature fast-path skip)
+        - After hydration, warm single-page AND multi-page prepare+hydrate perform ZERO
+          full-file reads and ZERO SHA-256/CRC32 re-hashes
+        - Same-size in-place overwrite + mtime restore (os.utime) caught via ctime_ns
+        - Manifest and .raw sidecar mutation/removal/symlink caught fail-closed
+        - strict_disk_reverify=True and MONGRELKV_STRICT_DISK_REVERIFY=1 force full re-read
+        - invalidate_tenant / invalidate_path scope isolation + concurrent hydrated eviction
+          falling back safely through load_pinned_blob
+        """
+        import time as _time
+        from unittest import mock
+
+        from mlx_lm.models import llama as llama_mod
+
+        import omlx.mongrelkv as omlx_mk
+        from omlx.api.shared_models import MongrelKVPageSpec
+
+        mx.random.seed(909)
+        cfg = llama_mod.ModelArgs(
+            model_type="llama",
+            hidden_size=64,
+            num_hidden_layers=2,
+            intermediate_size=128,
+            num_attention_heads=4,
+            rms_norm_eps=1e-5,
+            vocab_size=128,
+            head_dim=32,
+            num_key_value_heads=2,
+        )
+        model = llama_mod.Model(cfg)
+        mx.eval(model.parameters())
+
+        rng = np.random.default_rng(909)
+
+        def _make_blob(seed_scale: float) -> bytes:
+            layers = {
+                lid: (
+                    rng.standard_normal((4, 2, 32)).astype(np.float32) * seed_scale,
+                    rng.standard_normal((4, 2, 32)).astype(np.float32) * seed_scale,
+                )
+                for lid in (0, 1)
+            }
+            return encode_mkkv_v2(
+                scope="generic_global",
+                n_tokens=4,
+                layers_kv=layers,
+                layer_quants={0: KvQuantKind.INT8_G32, 1: KvQuantKind.INT8_G32},
+                n_kv_heads=2,
+            )
+
+        blob1 = _make_blob(0.4)
+        blob2 = _make_blob(0.7)
+        sha1 = compute_sha256_hex(blob1)
+        sha2 = compute_sha256_hex(blob2)
+        raw1 = b"doc1-raw-sidecar"
+        raw2 = b"doc2-raw-sidecar"
+        man1 = _make_canonical_manifest(raw1, blob1, payload_reference="doc1.mkkv")
+        man1["layer_set"] = [0, 1]
+        man1["shape"] = [2, 4, 2]
+        man2 = _make_canonical_manifest(raw2, blob2, payload_reference="doc2.mkkv")
+        man2["layer_set"] = [0, 1]
+        man2["shape"] = [2, 4, 2]
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            p1 = root / "doc1.mkkv"
+            p1.write_bytes(blob1)
+            (root / "doc1.raw").write_bytes(raw1)
+            (root / "doc1.manifest.json").write_text(json.dumps(man1), encoding="utf-8")
+
+            p2 = root / "doc2.mkkv"
+            p2.write_bytes(blob2)
+            (root / "doc2.raw").write_bytes(raw2)
+            (root / "doc2.manifest.json").write_text(json.dumps(man2), encoding="utf-8")
+
+            pc = omlx_mk.MongrelKVPageCache()
+            self.assertFalse(pc.immutable_page_cache)
+            self.assertFalse(pc.strict_disk_reverify)
+            self.assertEqual(
+                pc.path_meta_cache.max_entries,
+                omlx_mk.DEFAULT_PATH_META_CACHE_MAX_ENTRIES,
+            )
+
+            # 1. Cold load -> path_meta_cache populated (blob-free), NOT yet hydrated.
+            prep_cold = prepare_mongrelkv_injection(
+                MongrelKVRequestOptions(
+                    page="doc1.mkkv", tenant_id="t1", expected_sha256=sha1
+                ),
+                allowed_dir=root,
+                model=model,
+                model_key="llama-stat",
+                page_cache=pc,
+            )
+            self.assertIsNotNone(prep_cold.raw_blob)
+            self.assertEqual(pc.stats["stat_fast_path_hits"], 0)
+            self.assertEqual(pc.stats["stat_fast_path_misses"], 1)
+            self.assertEqual(len(pc.path_meta_cache), 1)
+            self.assertIsNone(prep_cold.page.layers[0].k_data)
+
+            # 2. Second prepare BEFORE hydration MUST still miss stat fast path (hydrated-first!).
+            prep_unhyd = prepare_mongrelkv_injection(
+                MongrelKVRequestOptions(
+                    page="doc1.mkkv", tenant_id="t1", expected_sha256=sha1
+                ),
+                allowed_dir=root,
+                model=model,
+                model_key="llama-stat",
+                page_cache=pc,
+            )
+            self.assertIsNotNone(prep_unhyd.raw_blob)
+            self.assertEqual(pc.stats["stat_fast_path_hits"], 0)
+            self.assertEqual(pc.stats["digest_hits"], 1)
+
+            # 3. Hydrate both pages (multi-page composition) so both are in hydrated_cache.
+            prep_multi_cold = prepare_mongrelkv_injection(
+                MongrelKVRequestOptions(
+                    pages=[
+                        MongrelKVPageSpec(page="doc1.mkkv", expected_sha256=sha1),
+                        MongrelKVPageSpec(page="doc2.mkkv", expected_sha256=sha2),
+                    ],
+                    tenant_id="t1",
+                ),
+                allowed_dir=root,
+                model=model,
+                model_key="llama-stat",
+                page_cache=pc,
+            )
+            hc_cold, _, cached_cold, _ = hydrate_omlx_prompt_cache(
+                model, [1, 2, 3], prep_multi_cold, page_cache=pc
+            )
+            self.assertEqual(cached_cold, 8)
+
+            # 4. Warm multi-page prepare + hydrate MUST skip ALL full-file reads and SHA-256 hashes!
+            read_calls = 0
+            digest_calls = 0
+            orig_read = omlx_mk.MongrelKVPageCache._read_page_bundle_with_id
+            orig_vdig = omlx_mk.verify_blob_digests
+
+            def _count_read(*args, **kwargs):
+                nonlocal read_calls
+                read_calls += 1
+                return orig_read(*args, **kwargs)
+
+            def _count_vdig(blob_arg, *args, **kwargs):
+                nonlocal digest_calls
+                if blob_arg:
+                    digest_calls += 1
+                return orig_vdig(blob_arg, *args, **kwargs)
+
+            with (
+                mock.patch.object(
+                    omlx_mk.MongrelKVPageCache,
+                    "_read_page_bundle_with_id",
+                    side_effect=_count_read,
+                ),
+                mock.patch.object(
+                    omlx_mk, "verify_blob_digests", side_effect=_count_vdig
+                ),
+            ):
+                hits_before = pc.stats["stat_fast_path_hits"]
+                hyd_before = pc.stats["hydrated_hits"]
+                prep_multi_warm = prepare_mongrelkv_injection(
+                    MongrelKVRequestOptions(
+                        pages=[
+                            MongrelKVPageSpec(page="doc1.mkkv", expected_sha256=sha1),
+                            MongrelKVPageSpec(page="doc2.mkkv", expected_sha256=sha2),
+                        ],
+                        tenant_id="t1",
+                    ),
+                    allowed_dir=root,
+                    model=model,
+                    model_key="llama-stat",
+                    page_cache=pc,
+                )
+                self.assertIsNone(prep_multi_warm.resolved_pages[0].raw_blob)
+                self.assertIsNone(prep_multi_warm.resolved_pages[1].raw_blob)
+                self.assertEqual(read_calls, 0)
+                self.assertEqual(digest_calls, 0)
+                self.assertEqual(pc.stats["stat_fast_path_hits"], hits_before + 2)
+
+                hc_warm, _, cached_warm, _ = hydrate_omlx_prompt_cache(
+                    model, [1, 2, 3], prep_multi_warm, page_cache=pc
+                )
+                self.assertEqual(cached_warm, 8)
+                self.assertEqual(read_calls, 0)
+                self.assertEqual(digest_calls, 0)
+                self.assertEqual(pc.stats["hydrated_hits"], hyd_before + 2)
+
+            for lid in (0, 1):
+                np.testing.assert_array_equal(
+                    np.asarray(hc_warm[lid].keys[:, :, :8, :].astype(mx.float32)),
+                    np.asarray(hc_cold[lid].keys[:, :, :8, :].astype(mx.float32)),
+                )
+
+            # 5. Different pos_offset (delta_pos=4 when only delta_pos=0 is hydrated) MUST NOT
+            #    produce a false stat_fast_path_hits!
+            hits_before_delta = pc.stats["stat_fast_path_hits"]
+            prep_delta4 = prepare_mongrelkv_injection(
+                MongrelKVRequestOptions(
+                    page="doc1.mkkv", pos_offset=4, tenant_id="t1", expected_sha256=sha1
+                ),
+                allowed_dir=root,
+                model=model,
+                model_key="llama-stat",
+                num_prompt_tokens=8,
+                page_cache=pc,
+            )
+            self.assertEqual(pc.stats["stat_fast_path_hits"], hits_before_delta)
+            self.assertIsNotNone(prep_delta4.raw_blob)
+
+            # 5b. Concurrent hydrated eviction between prepare and hydrate safely falls back via load_pinned_blob.
+            pc.invalidate_hydrated_cache()
+            hc_fb, _, cached_fb, _ = hydrate_omlx_prompt_cache(
+                model, [1, 2, 3], prep_multi_warm, page_cache=pc
+            )
+            self.assertEqual(cached_fb, 8)
+            for lid in (0, 1):
+                np.testing.assert_array_equal(
+                    np.asarray(hc_fb[lid].keys[:, :, :8, :].astype(mx.float32)),
+                    np.asarray(hc_cold[lid].keys[:, :, :8, :].astype(mx.float32)),
+                )
+
+            # 6. strict_disk_reverify=True (kwarg & env var) forces full disk read + digest check.
+            read_calls = 0
+            with mock.patch.object(
+                omlx_mk.MongrelKVPageCache,
+                "_read_page_bundle_with_id",
+                side_effect=_count_read,
+            ):
+                s_strict, raw_strict, _ = pc.load_verified_summary(
+                    "doc1.mkkv",
+                    allowed_dir=root,
+                    tenant_id="t1",
+                    expected_sha256=sha1,
+                    strict_disk_reverify=True,
+                )
+                self.assertIsNotNone(raw_strict)
+                self.assertEqual(s_strict.sha256, sha1)
+                self.assertEqual(read_calls, 1)
+
+            with mock.patch.dict(os.environ, {"MONGRELKV_STRICT_DISK_REVERIFY": "1"}):
+                pc_env = omlx_mk.MongrelKVPageCache()
+                self.assertTrue(pc_env.strict_disk_reverify)
+                _, raw_env, _ = pc_env.load_verified_summary(
+                    "doc1.mkkv", allowed_dir=root, tenant_id="t1"
+                )
+                self.assertIsNotNone(raw_env)
+                self.assertEqual(len(pc_env.path_meta_cache), 0)
+
+            # 7. Tenant isolation: invalidate_tenant('t2') leaves 't1' stat fast path intact.
+            prep_t2 = prepare_mongrelkv_injection(
+                MongrelKVRequestOptions(page="doc1.mkkv", tenant_id="t2"),
+                allowed_dir=root,
+                model=model,
+                model_key="llama-stat",
+                page_cache=pc,
+            )
+            hydrate_omlx_prompt_cache(model, [1, 2, 3], prep_t2, page_cache=pc)
+            pc.invalidate_tenant("t2")
+            hits_t1 = pc.stats["stat_fast_path_hits"]
+            prep_t1_still = prepare_mongrelkv_injection(
+                MongrelKVRequestOptions(page="doc1.mkkv", tenant_id="t1"),
+                allowed_dir=root,
+                model=model,
+                model_key="llama-stat",
+                page_cache=pc,
+            )
+            self.assertIsNone(prep_t1_still.raw_blob)
+            self.assertEqual(pc.stats["stat_fast_path_hits"], hits_t1 + 1)
+
+            # 7b. invalidate_path("doc2.mkkv") WITHOUT allowed_dir cleanly evicts relative path-meta entry!
+            self.assertTrue(
+                pc.path_meta_cache.has_matching(
+                    lambda k: isinstance(k, tuple) and len(k) >= 2 and str(k[1]).endswith("doc2.mkkv")
+                )
+            )
+            pc.invalidate_path("doc2.mkkv")
+            self.assertFalse(
+                pc.path_meta_cache.has_matching(
+                    lambda k: isinstance(k, tuple) and len(k) >= 2 and str(k[1]).endswith("doc2.mkkv")
+                )
+            )
+            # Re-populate doc2.mkkv in path_meta_cache before testing .raw sidecar tamper eviction below.
+            prep_doc2_re = prepare_mongrelkv_injection(
+                MongrelKVRequestOptions(page="doc2.mkkv", tenant_id="t1"),
+                allowed_dir=root,
+                model=model,
+                model_key="llama-stat",
+                page_cache=pc,
+            )
+            self.assertIsNotNone(prep_doc2_re.raw_blob)
+            self.assertTrue(
+                pc.path_meta_cache.has_matching(
+                    lambda k: isinstance(k, tuple) and len(k) >= 2 and str(k[1]).endswith("doc2.mkkv")
+                )
+            )
+
+            # 8. Symlink rejection on stat path (follow_symlinks=False).
+            os.symlink(p1, root / "sym_doc1.mkkv")
+            with self.assertRaises(InvalidRequestError):
+                prepare_mongrelkv_injection(
+                    MongrelKVRequestOptions(page="sym_doc1.mkkv", tenant_id="t1"),
+                    allowed_dir=root,
+                    model=model,
+                    model_key="llama-stat",
+                    page_cache=pc,
+                )
+
+            # 9. Same-size in-place overwrite + mtime restore (os.utime) caught via ctime_ns!
+            st_orig = os.stat(p1)
+            _time.sleep(0.02)
+            corrupt = bytearray(blob1)
+            corrupt[0:4] = b"XXXX"
+            wfd = os.open(str(p1), os.O_WRONLY)
+            try:
+                os.write(wfd, bytes(corrupt))
+            finally:
+                os.close(wfd)
+            os.utime(p1, ns=(st_orig.st_atime_ns, st_orig.st_mtime_ns))
+            st_after = os.stat(p1)
+            self.assertEqual(st_after.st_ino, st_orig.st_ino)
+            self.assertEqual(st_after.st_size, st_orig.st_size)
+            self.assertEqual(st_after.st_mtime_ns, st_orig.st_mtime_ns)
+            self.assertNotEqual(st_after.st_ctime_ns, st_orig.st_ctime_ns)
+
+            ev_before = pc.stats["stat_stale_evictions"]
+            with self.assertRaises(InvalidRequestError):
+                prepare_mongrelkv_injection(
+                    MongrelKVRequestOptions(
+                        page="doc1.mkkv", tenant_id="t1", expected_sha256=sha1
+                    ),
+                    allowed_dir=root,
+                    model=model,
+                    model_key="llama-stat",
+                    page_cache=pc,
+                )
+            self.assertEqual(pc.stats["stat_stale_evictions"], ev_before + 1)
+
+            # 10. .raw sidecar mutation caught via bundle stat identity!
+            _time.sleep(0.02)
+            (root / "doc2.raw").write_bytes(b"TAMPERED-RAW-SIDECAR!!")
+            ev_raw = pc.stats["stat_stale_evictions"]
+            with self.assertRaises(InvalidRequestError):
+                prepare_mongrelkv_injection(
+                    MongrelKVRequestOptions(page="doc2.mkkv", tenant_id="t1"),
+                    allowed_dir=root,
+                    model=model,
+                    model_key="llama-stat",
+                    page_cache=pc,
+                )
+            self.assertEqual(pc.stats["stat_stale_evictions"], ev_raw + 1)
+            stats_snap = pc.get_cache_stats()
+            self.assertIn("path_meta_cache", stats_snap)
+            self.assertIn("stat_fast_path", stats_snap)
+
+            # 11. Atomic immutable_path_cache epoch guard rejects stale resurrection after invalidate_path/invalidate_tenant.
+            pc_imm = omlx_mk.MongrelKVPageCache(immutable_page_cache=True)
+            ep_before = pc_imm._immutable_epoch("t1")
+            pc_imm.invalidate_path("doc2.mkkv")
+            self.assertFalse(
+                pc_imm._put_immutable_if_epoch_matches(
+                    "t1", ep_before, ("root", "doc2.mkkv", "t1", "p", False), SimpleNamespace(), 64
+                )
+            )
+            ep_t1 = pc_imm._immutable_epoch("t1")
+            pc_imm.invalidate_tenant("t1")
+            self.assertFalse(
+                pc_imm._put_immutable_if_epoch_matches(
+                    "t1", ep_t1, ("root", "doc2.mkkv", "t1", "p", False), SimpleNamespace(), 64
+                )
+            )
+            self.assertEqual(len(pc_imm.immutable_path_cache), 0)
 
 
 if __name__ == "__main__":

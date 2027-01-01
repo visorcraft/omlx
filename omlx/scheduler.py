@@ -81,7 +81,11 @@ from .exceptions import (
 from .lora_adapters import AdapterError, AdapterSwitch
 from .memory_monitor import _ane_prefill_transient_bytes, _prefill_scratch_requirements
 from .model_settings import is_qwen4_exp_model_type
-from .mongrelkv import hydrate_omlx_prompt_cache, is_complete_pure_gqa_mongrelkv
+from .mongrelkv import (
+    estimate_mongrelkv_resident_bytes,
+    hydrate_omlx_prompt_cache,
+    is_complete_pure_gqa_mongrelkv,
+)
 from .patches.inkling2 import INKLING2_MODEL_TYPES
 from .patches.inkling2.kernels import (
     prefill_mask_elements as inkling2_prefill_mask_elements,
@@ -12345,6 +12349,19 @@ class Scheduler:
         )
 
     @staticmethod
+    def _mongrel_kv_page_tokens(mk: object) -> int:
+        total = getattr(mk, "total_page_tokens", None)
+        if total is not None:
+            return int(total)
+        pg = getattr(mk, "page", None)
+        if pg is not None and hasattr(pg, "n_tokens"):
+            return int(pg.n_tokens)
+        env = getattr(pg, "envelope", None) if pg is not None else None
+        if env is not None and hasattr(env, "n_pos"):
+            return int(env.n_pos)
+        return 0
+
+    @staticmethod
     def _mongrel_kv_cache_tokens(
         request: Request, output_tokens: list[int] | tuple[int, ...] | None = None
     ) -> list[int]:
@@ -12353,7 +12370,7 @@ class Scheduler:
         if mk is None:
             return prompt_tokens + (list(output_tokens) if output_tokens else [])
         pos_offset = int(mk.pos_offset)
-        page_n = int(mk.page.n_tokens)
+        page_n = Scheduler._mongrel_kv_page_tokens(mk)
         extra = list(output_tokens) if output_tokens else []
         return (
             prompt_tokens[:pos_offset]
@@ -12427,7 +12444,7 @@ class Scheduler:
                         reconstructed = None
 
             pos_offset = int(request.mongrel_kv.pos_offset)
-            page_n = int(request.mongrel_kv.page.n_tokens)
+            page_n = self._mongrel_kv_page_tokens(request.mongrel_kv)
             if (
                 reconstructed is not None
                 and matched_block_table is not None
@@ -12467,6 +12484,36 @@ class Scheduler:
                         request.shared_prefix_blocks,
                     )
                     return
+
+            if (
+                self._prefill_memory_guard
+                and self._memory_hard_limit_bytes > 0
+                and self.memory_monitor is not None
+            ):
+                injected_bytes = estimate_mongrelkv_resident_bytes(
+                    request.mongrel_kv, self.model
+                )
+                current_bytes = self._current_usage_bytes()
+                hard_limit = self._admission_limit_bytes()
+                if injected_bytes > 0 and current_bytes + injected_bytes > hard_limit:
+                    self._raise_prefill_eviction_if_available(
+                        request_id=request.request_id,
+                        current=current_bytes,
+                        target_cap=hard_limit,
+                        predicted_transient=injected_bytes,
+                        requested_tokens=page_n,
+                        reason="mongrelkv_hydrate",
+                    )
+                    raise PrefillMemoryExceededError(
+                        self._format_rejection_message(
+                            estimated=current_bytes + injected_bytes,
+                            current=current_bytes,
+                            peak=injected_bytes,
+                            hard_limit=hard_limit,
+                        ),
+                        estimated_bytes=int(current_bytes + injected_bytes),
+                        limit_bytes=int(hard_limit),
+                    )
 
             prompt_cache, remaining_tokens, cached_tokens, summary = (
                 hydrate_omlx_prompt_cache(
@@ -14431,6 +14478,12 @@ class Scheduler:
             request, "requeued_output_tokens"
         )
         cached_tokens = request.cached_tokens or 0
+        if request.mongrel_kv is not None:
+            page_tokens = self._mongrel_kv_page_tokens(request.mongrel_kv)
+            prompt_tokens += page_tokens
+            if request.remaining_tokens is not None:
+                rem_n = len(request.remaining_tokens)
+                cached_tokens = max(0, min(cached_tokens, prompt_tokens - rem_n))
 
         # A request paused mid-prefill for an eviction attempt resumes its own
         # prefill. Usage now includes that progress, so re-admitting it against
@@ -14727,6 +14780,44 @@ class Scheduler:
             estimated_bytes=safety_rejection.estimated_bytes,
             limit_bytes=safety_rejection.limit_bytes,
         )
+
+    def preflight_mongrelkv_or_raise(
+        self,
+        mongrel_kv: object,
+        *,
+        request_id: str | None = None,
+    ) -> None:
+        """Pre-StreamingResponse memory check for MongrelKV hydration (including 2x multi-page peak)."""
+        if mongrel_kv is None:
+            return
+        if not self._prefill_memory_guard:
+            return
+        if self._memory_hard_limit_bytes <= 0:
+            return
+        if self.memory_monitor is None:
+            return
+        injected_bytes = estimate_mongrelkv_resident_bytes(mongrel_kv, self.model)
+        if injected_bytes <= 0:
+            return
+        current = self._current_usage_bytes(refresh_mlx_active=False)
+        admission_limit = self._admission_limit_bytes()
+        if current + injected_bytes > admission_limit:
+            if not request_id:
+                import uuid as _uuid
+
+                request_id = f"preflight-{_uuid.uuid4().hex[:8]}"
+            message = self._format_rejection_message(
+                estimated=current + injected_bytes,
+                current=current,
+                peak=injected_bytes,
+                hard_limit=admission_limit,
+            )
+            raise PrefillMemoryExceededError(
+                message=message,
+                request_id=request_id,
+                estimated_bytes=int(current + injected_bytes),
+                limit_bytes=int(admission_limit),
+            )
 
     def preflight_eviction_request(
         self,

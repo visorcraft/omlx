@@ -77,6 +77,7 @@ def _has_cli_overrides(args) -> bool:
         "hot_cache_write_through",
         "initial_cache_blocks",
         "enable_mongrel_kv_dir",
+        "mongrel_kv_profiles",
         "mcp_config",
         "hf_endpoint",
         "hf_cache_enabled",
@@ -568,22 +569,35 @@ def serve_command(args):
         # Initialize server
         # Note: pinned_models and default_model are managed via admin page (model_settings.json)
         # Sampling parameters (max_tokens, temperature, etc.) are per-model settings
-        from .mongrelkv import resolve_mongrel_kv_hmac_key
+        mk_key_str = getattr(args, "mongrel_kv_hmac_key", None)
+        mk_key_file = getattr(args, "mongrel_kv_hmac_key_file", None)
+        mk_profiles_path = getattr(settings.cache, "mongrel_kv_profiles", None)
+        mongrel_kv_hmac_key_bytes = None
+        mongrel_kv_profiles = None
+        if mk_key_str or mk_key_file or mk_profiles_path:
+            from .mongrelkv import load_mongrel_kv_profiles, resolve_mongrel_kv_hmac_key
 
-        try:
-            mongrel_kv_hmac_key_bytes = resolve_mongrel_kv_hmac_key(
-                key_str=getattr(args, "mongrel_kv_hmac_key", None),
-                key_file=getattr(args, "mongrel_kv_hmac_key_file", None),
-            )
-        except ValueError as exc:
-            print(f"Configuration error: {exc}", file=sys.stderr)
-            raise SystemExit(1) from exc
+            try:
+                mongrel_kv_hmac_key_bytes = resolve_mongrel_kv_hmac_key(
+                    key_str=mk_key_str,
+                    key_file=mk_key_file,
+                )
+                if mk_profiles_path:
+                    mongrel_kv_profiles = load_mongrel_kv_profiles(
+                        mk_profiles_path,
+                        allowed_dir=getattr(settings.cache, "mongrel_kv_dir", None),
+                        hmac_key=mongrel_kv_hmac_key_bytes,
+                    )
+            except ValueError as exc:
+                print(f"Configuration error: {exc}", file=sys.stderr)
+                raise SystemExit(1) from exc
         init_server(
             model_dirs=[str(d) for d in model_dirs],
             scheduler_config=scheduler_config,
             api_key=settings.auth.api_key,
             global_settings=settings,
             mongrel_kv_hmac_key=mongrel_kv_hmac_key_bytes,
+            mongrel_kv_profiles=mongrel_kv_profiles,
         )
         latest_transformers(settings.base_path).finish_boot()
 
@@ -1517,6 +1531,13 @@ Example directory structure:
         default=None,
         help="Optional path to an owner-only (0600) regular file holding the HMAC-SHA256 "
         "verification key for MongrelKV manifests (<= 4096 bytes).",
+    )
+    serve_parser.add_argument(
+        "--mongrel-kv-profiles",
+        type=str,
+        default=None,
+        help="Optional path to a JSON file mapping virtual model aliases to underlying "
+        "models and default MongrelKV page compositions (requires --enable-mongrel-kv-dir).",
     )
 
     # MCP options

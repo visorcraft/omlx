@@ -244,6 +244,7 @@ class MessagesRequest(BaseModel):
     output_config: OutputConfig | None = None
     # Chat template kwargs (e.g. enable_thinking, reasoning_effort)
     chat_template_kwargs: dict[str, Any] | None = None
+    preserve_thinking: bool | None = None
     # MongrelKV opt-in sparse/hybrid KV page injection (requires --enable-mongrel-kv-dir)
     mongrel_kv: MongrelKVRequestOptions | None = None
     mongrel_kv_page: str | None = None
