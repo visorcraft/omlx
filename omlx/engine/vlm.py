@@ -5527,6 +5527,7 @@ class VLMBatchedEngine(BaseEngine):
             adapter=kwargs.get("adapter", self.lora_default),
             skip_cache_store=bool(kwargs.get("skip_cache_store", False)),
             bypass_prefix_cache=bool(kwargs.get("bypass_prefix_cache", False)),
+            mongrel_kv=kwargs.get("mongrel_kv"),
             preserve_reasoning=bool(kwargs.get("preserve_reasoning", False)),
             **specprefill_kwargs,
         )
@@ -5653,6 +5654,7 @@ class VLMBatchedEngine(BaseEngine):
             adapter=kwargs.get("adapter", self.lora_default),
             skip_cache_store=bool(kwargs.get("skip_cache_store", False)),
             bypass_prefix_cache=bool(kwargs.get("bypass_prefix_cache", False)),
+            mongrel_kv=kwargs.get("mongrel_kv"),
             preserve_reasoning=bool(kwargs.get("preserve_reasoning", False)),
             benchmark_trace=bool(kwargs.get("benchmark_trace", False)),
             benchmark_ane_sequence_length=int(
@@ -6325,6 +6327,11 @@ class VLMBatchedEngine(BaseEngine):
             raise InvalidRequestError(
                 "logit_bias is not supported with diffusion models.",
                 field="logit_bias",
+            )
+        if kwargs.get("mongrel_kv") is not None:
+            raise InvalidRequestError(
+                "MongrelKV injection is not supported with diffusion models.",
+                field="mongrel_kv",
             )
 
     def _diffusion_apply_chat_template(

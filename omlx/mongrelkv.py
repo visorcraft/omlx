@@ -34,6 +34,66 @@ from mlx_lm.models.cache import (
     make_prompt_cache,
 )
 
+try:
+    from mlx_vlm.models import cache as _vlm_cache
+except ImportError:
+    _vlm_cache = None
+
+_KV_CACHE_TYPES: tuple[type, ...] = tuple(
+    t
+    for t in (
+        KVCache,
+        getattr(_vlm_cache, "KVCache", None) if _vlm_cache is not None else None,
+    )
+    if t is not None
+)
+_ROTATING_KV_CACHE_TYPES: tuple[type, ...] = tuple(
+    t
+    for t in (
+        RotatingKVCache,
+        getattr(_vlm_cache, "RotatingKVCache", None)
+        if _vlm_cache is not None
+        else None,
+    )
+    if t is not None
+)
+_ARRAYS_CACHE_TYPES: tuple[type, ...] = tuple(
+    t
+    for t in (
+        ArraysCache,
+        getattr(_vlm_cache, "ArraysCache", None) if _vlm_cache is not None else None,
+    )
+    if t is not None
+)
+_CACHE_LIST_TYPES: tuple[type, ...] = tuple(
+    t
+    for t in (
+        CacheList,
+        getattr(_vlm_cache, "CacheList", None) if _vlm_cache is not None else None,
+    )
+    if t is not None
+)
+
+
+def _is_rotating_kv_cache(entry: Any) -> bool:
+    return isinstance(entry, _ROTATING_KV_CACHE_TYPES)
+
+
+def _is_plain_kv_cache(entry: Any) -> bool:
+    return isinstance(entry, _KV_CACHE_TYPES) and not _is_rotating_kv_cache(entry)
+
+
+def _is_any_kv_cache(entry: Any) -> bool:
+    return isinstance(entry, _KV_CACHE_TYPES) or _is_rotating_kv_cache(entry)
+
+
+def _is_arrays_cache(entry: Any) -> bool:
+    return isinstance(entry, _ARRAYS_CACHE_TYPES)
+
+
+def _is_cache_list(entry: Any) -> bool:
+    return isinstance(entry, _CACHE_LIST_TYPES)
+
 from .api.shared_models import MongrelKVRequestOptions
 from .exceptions import InvalidRequestError
 
@@ -942,13 +1002,20 @@ def enforce_mongrel_kv_thinking_disabled(
 def _is_looped_model(model: Any) -> bool:
     """Return True if the model or its config declares looped/recurrent-depth execution."""
     candidates = [model]
-    args = getattr(model, "args", None)
-    if args is not None:
-        candidates.append(args)
-        for sub in ("text", "text_config"):
-            nested = getattr(args, sub, None)
-            if nested is not None:
-                candidates.append(nested)
+    lm = getattr(model, "_language_model", None) or getattr(model, "language_model", None)
+    if lm is not None:
+        candidates.append(lm)
+    for root in (model, lm):
+        if root is None:
+            continue
+        for attr in ("args", "config"):
+            cfg = getattr(root, attr, None)
+            if cfg is not None:
+                candidates.append(cfg)
+                for sub in ("text", "text_config"):
+                    nested = getattr(cfg, sub, None)
+                    if nested is not None:
+                        candidates.append(nested)
     for obj in candidates:
         for attr in ("is_looped", "looped"):
             if getattr(obj, attr, False) is True:
@@ -965,9 +1032,23 @@ def _is_looped_model(model: Any) -> bool:
 
 def _concrete_layer_count(model: Any, model_layers: Sequence[Any]) -> int:
     total = len(model_layers)
-    args = getattr(model, "args", None)
-    text_args = getattr(args, "text", None) or getattr(args, "text_config", None) or args
-    shared = getattr(text_args, "num_kv_shared_layers", 0) if text_args is not None else 0
+    lm = getattr(model, "_language_model", None) or getattr(model, "language_model", None)
+    args = (
+        getattr(lm, "args", None)
+        or getattr(lm, "config", None)
+        or getattr(model, "args", None)
+        or getattr(model, "config", None)
+    )
+    text_args = (
+        (args.get("text") or args.get("text_config") or args)
+        if isinstance(args, Mapping)
+        else (getattr(args, "text", None) or getattr(args, "text_config", None) or args)
+    )
+    shared = (
+        text_args.get("num_kv_shared_layers", 0)
+        if isinstance(text_args, Mapping)
+        else (getattr(text_args, "num_kv_shared_layers", 0) if text_args is not None else 0)
+    )
     if isinstance(shared, int) and 0 < shared < total:
         return total - shared
     return total
@@ -1002,32 +1083,71 @@ def _classify_model_layer(ml: Any) -> str:
     return "full_attention"
 
 
+def _iter_dtype_candidate_modules(model: Any) -> list[Any]:
+    """Return candidate submodules (supporting raw mlx-lm models and VLMModelAdapter)."""
+    candidates: list[Any] = []
+    seen: set[int] = set()
+
+    def _add(obj: Any) -> None:
+        if obj is not None and id(obj) not in seen:
+            seen.add(id(obj))
+            candidates.append(obj)
+
+    for root in (
+        getattr(model, "_language_model", None),
+        getattr(model, "language_model", None),
+        model,
+        getattr(model, "_vlm_model", None),
+    ):
+        if root is None:
+            continue
+        for attr in ("model", "backbone"):
+            sub = getattr(root, attr, None)
+            if sub is not None:
+                _add(sub)
+                _add(getattr(sub, "language_model", None))
+                _add(getattr(getattr(sub, "language_model", None), "model", None))
+        _add(root)
+    return candidates
+
+
 def _infer_model_dtype_name_pure(model: Any) -> str:
     """Inspect model dtype without running any MLX/Metal evaluation."""
     if model is None:
         return "float32"
-    candidates = []
-    for attr in ("model", "backbone"):
-        sub = getattr(model, attr, None)
-        if sub is not None:
-            candidates.append(sub)
-            lm = getattr(sub, "language_model", None)
-            if lm is not None:
-                candidates.append(lm)
-    candidates.append(model)
-    for obj in candidates:
+    for obj in _iter_dtype_candidate_modules(model):
         for attr_name in ("embed_tokens", "embeddings", "norm", "norm_f"):
             mod = getattr(obj, attr_name, None)
-            w = getattr(mod, "weight", None)
-            dt = getattr(w, "dtype", None)
-            if dt is not None:
-                s = str(dt)
-                if "float16" in s and "bfloat16" not in s:
-                    return "float16"
-                if "bfloat16" in s:
-                    return "bfloat16"
-                if "float32" in s:
-                    return "float32"
+            if mod is None:
+                continue
+            # QuantizedEmbedding packs weights as uint32; scales carries compute dtype.
+            for param_name in ("scales", "weight"):
+                w = getattr(mod, param_name, None)
+                dt = getattr(w, "dtype", None)
+                if dt is not None:
+                    s = str(dt)
+                    if "float16" in s and "bfloat16" not in s:
+                        return "float16"
+                    if "bfloat16" in s:
+                        return "bfloat16"
+                    if "float32" in s:
+                        return "float32"
+    try:
+        layers = _get_model_layers(model)
+        if layers:
+            for norm_attr in ("input_layernorm", "post_attention_layernorm"):
+                w = getattr(getattr(layers[0], norm_attr, None), "weight", None)
+                dt = getattr(w, "dtype", None)
+                if dt is not None:
+                    s = str(dt)
+                    if "float16" in s and "bfloat16" not in s:
+                        return "float16"
+                    if "bfloat16" in s:
+                        return "bfloat16"
+                    if "float32" in s:
+                        return "float32"
+    except MongrelKVCompatibilityError:
+        pass
     return "float32"
 
 
@@ -1157,33 +1277,29 @@ def describe_omlx_mongrelkv_capabilities(model: Any) -> MongrelKVCapabilities:
 def _infer_model_dtype(model: Any) -> mx.Dtype:
     if model is None:
         return mx.float32
-    candidates = []
-    for attr in ("model", "backbone"):
-        sub = getattr(model, attr, None)
-        if sub is not None:
-            candidates.append(sub)
-            lm = getattr(sub, "language_model", None)
-            if lm is not None:
-                candidates.append(lm)
-    candidates.append(model)
-    for obj in candidates:
+    float_dtypes = (mx.float32, mx.float16, mx.bfloat16)
+    for obj in _iter_dtype_candidate_modules(model):
         for emb_name in ("embed_tokens", "embeddings"):
             emb = getattr(obj, emb_name, None)
-            weight = getattr(emb, "weight", None)
-            if isinstance(weight, mx.array) and weight.dtype in (
-                mx.float32,
-                mx.float16,
-                mx.bfloat16,
-            ):
-                return weight.dtype
+            if emb is None:
+                continue
+            for param_name in ("scales", "weight"):
+                weight = getattr(emb, param_name, None)
+                if isinstance(weight, mx.array) and weight.dtype in float_dtypes:
+                    return weight.dtype
         norm = getattr(obj, "norm", None) or getattr(obj, "norm_f", None)
         weight = getattr(norm, "weight", None)
-        if isinstance(weight, mx.array) and weight.dtype in (
-            mx.float32,
-            mx.float16,
-            mx.bfloat16,
-        ):
+        if isinstance(weight, mx.array) and weight.dtype in float_dtypes:
             return weight.dtype
+    try:
+        layers = _get_model_layers(model)
+        if layers:
+            for norm_attr in ("input_layernorm", "post_attention_layernorm"):
+                weight = getattr(getattr(layers[0], norm_attr, None), "weight", None)
+                if isinstance(weight, mx.array) and weight.dtype in float_dtypes:
+                    return weight.dtype
+    except MongrelKVCompatibilityError:
+        pass
     return mx.float32
 
 
@@ -1228,7 +1344,15 @@ def _infer_layer_rope_params(
         raise MongrelKVCompatibilityError(
             f"Layer {layer_idx} has no attention module for RoPE rebasing"
         )
-    cfg = getattr(attn, "config", None) or getattr(model, "args", None)
+    lm = getattr(model, "_language_model", None) or getattr(model, "language_model", None)
+    cfg = (
+        getattr(attn, "config", None)
+        or getattr(attn, "args", None)
+        or getattr(lm, "config", None)
+        or getattr(lm, "args", None)
+        or getattr(getattr(model, "args", None), "text_config", None)
+        or getattr(model, "args", None)
+    )
     model_type = str(
         getattr(model, "model_type", "")
         or getattr(cfg, "model_type", "")
@@ -1902,8 +2026,14 @@ class MongrelKVPageCache:
                 if callable(resolve_blob)
                 else int(_mk_sec.MAX_MONGREL_KV_BLOB_BYTES)
             )
+            blob_hint = getattr(_mk_sec, "_BLOB_LIMIT_OVERRIDE_HINT", None)
             raw_blob = _mk_sec._read_confined_leaf(
-                parent_fd, leaf, max_blob, str(path), optional=False
+                parent_fd,
+                leaf,
+                max_blob,
+                str(path),
+                optional=False,
+                override_hint=blob_hint,
             )
             assert raw_blob is not None
             stem = (
@@ -1912,7 +2042,12 @@ class MongrelKVPageCache:
                 else leaf
             )
             raw_sidecar = _mk_sec._read_confined_leaf(
-                parent_fd, f"{stem}.raw", max_blob, f"{stem}.raw", optional=True
+                parent_fd,
+                f"{stem}.raw",
+                max_blob,
+                f"{stem}.raw",
+                optional=True,
+                override_hint=blob_hint,
             )
             raw_manifest = _mk_sec._read_confined_leaf(
                 parent_fd,
@@ -2908,8 +3043,7 @@ def _hydrate_mkkv(
     is_pure_gqa = (
         not page.has_local_layers
         and all(
-            isinstance(prompt_cache[layer.layer_id], KVCache)
-            and not isinstance(prompt_cache[layer.layer_id], RotatingKVCache)
+            _is_plain_kv_cache(prompt_cache[layer.layer_id])
             for layer in page.layers
         )
     )
@@ -3085,7 +3219,7 @@ def _hydrate_mkkv(
     for idx, entry in enumerate(prompt_cache):
         if idx in populated_set:
             continue
-        if isinstance(entry, RotatingKVCache):
+        if _is_rotating_kv_cache(entry):
             if pos_offset == 0 and (
                 entry.offset != 0 or entry.keys is not None or entry.values is not None
             ):
@@ -3165,7 +3299,7 @@ def _hydrate_mhsp(
     ple_cache_indices = [
         i
         for i, entry in enumerate(prompt_cache)
-        if isinstance(entry, ArraysCache) and len(entry.cache) >= 4
+        if _is_arrays_cache(entry) and len(entry.cache) >= 4
     ]
     ple_hydrated = False
     mtp_present = False
@@ -3212,7 +3346,7 @@ def _hydrate_mhsp(
                 ok_flags.extend((k_ok, v_ok))
 
                 idx_pair: tuple[mx.array, mx.array] | None = None
-                if isinstance(target, CacheList):
+                if _is_cache_list(target):
                     if layer.indexer is None:
                         raise MongrelKVCompatibilityError(
                             f"MHSP QSA layer {lid} missing indexer state"
@@ -3316,7 +3450,7 @@ def _hydrate_mhsp(
     saved_qsa = []
     for lid, _, _, idx_pair in staged_qsa:
         target = prompt_cache[lid]
-        if isinstance(target, CacheList):
+        if _is_cache_list(target):
             if not target[0].empty() or (idx_pair is not None and not target[1].empty()):
                 raise MongrelKVCompatibilityError(
                     f"MHSP QSA layer {lid} target cache must be empty before hydration"
@@ -3347,7 +3481,7 @@ def _hydrate_mhsp(
     try:
         for lid, k_mx, v_mx, idx_pair in staged_qsa:
             target = prompt_cache[lid]
-            if isinstance(target, CacheList):
+            if _is_cache_list(target):
                 target[0].update_and_fetch(k_mx, v_mx)
                 if idx_pair is not None:
                     target[1].update_and_fetch(idx_pair[0], idx_pair[1])
@@ -3404,11 +3538,11 @@ def _hydrate_chsp(
         m_i = 0
         a_i = 0
         for c_idx, target in enumerate(prompt_cache):
-            if isinstance(target, ArraysCache):
+            if _is_arrays_cache(target):
                 conv_mx, ssm_mx = hydrated_entry.chsp_mamba[m_i]
                 m_i += 1
                 staged_mamba.append((c_idx, conv_mx, ssm_mx))
-            elif isinstance(target, KVCache) and not isinstance(target, RotatingKVCache):
+            elif _is_plain_kv_cache(target):
                 k_mx, v_mx = hydrated_entry.chsp_attn[a_i]
                 a_i += 1
                 staged_attn.append((c_idx, k_mx, v_mx))
@@ -3422,7 +3556,7 @@ def _hydrate_chsp(
         ssm_shape = (hdr.ssm_n_heads, hdr.ssm_head_dim, hdr.ssm_state_size)
 
         for c_idx, target in enumerate(prompt_cache):
-            if isinstance(target, ArraysCache):
+            if _is_arrays_cache(target):
                 mlayer = page.mamba_layers[mamba_idx]
                 mamba_idx += 1
                 conv_mx = _stage_mx_array(mlayer.conv_state[None, ...], kv_dtype)
@@ -3436,7 +3570,7 @@ def _hydrate_chsp(
                     ssm_mx = mx.array(mlayer.ssm_state[None, ...], dtype=mx.float32)
                 staged_mamba.append((c_idx, conv_mx, ssm_mx))
                 staged_finite.extend((conv_mx, ssm_mx))
-            elif isinstance(target, KVCache) and not isinstance(target, RotatingKVCache):
+            elif _is_plain_kv_cache(target):
                 alayer = page.attn_layers[attn_idx]
                 attn_idx += 1
                 k_mx, k_ok = _stage_hybrid_kv_wire_mx(
@@ -3514,7 +3648,7 @@ def _hydrate_chsp(
 def _eval_cache_arrays(prompt_cache: list[Any]) -> None:
     arrays: list[mx.array] = []
     for entry in prompt_cache:
-        if isinstance(entry, CacheList):
+        if _is_cache_list(entry):
             _eval_cache_arrays(list(entry.caches))
             continue
         state = getattr(entry, "state", None)
@@ -3694,7 +3828,7 @@ def hydrate_omlx_prompt_cache(
 
 def _stage_kv_entry_f32(entry: Any, layer_id: int) -> tuple[mx.array, mx.array]:
     """Slice and cast a live KVCache/RotatingKVCache to lazy FP32 MLX arrays without syncing."""
-    if not isinstance(entry, (KVCache, RotatingKVCache)):
+    if not _is_any_kv_cache(entry):
         raise MongrelKVCompatibilityError(
             f"Layer {layer_id} expected KVCache for extraction, got {type(entry).__name__}"
         )
@@ -3703,7 +3837,7 @@ def _stage_kv_entry_f32(entry: Any, layer_id: int) -> tuple[mx.array, mx.array]:
             f"Layer {layer_id} KVCache is empty (offset={entry.offset})"
         )
     n_tok = int(entry.offset)
-    if isinstance(entry, RotatingKVCache) and n_tok > int(entry.max_size):
+    if _is_rotating_kv_cache(entry) and n_tok > int(entry.max_size):
         raise MongrelKVCompatibilityError(
             f"Layer {layer_id} RotatingKVCache has wrapped (offset={n_tok} > max_size={entry.max_size})"
         )
@@ -3905,7 +4039,7 @@ def extract_omlx_mhsp_page(
     ple_index = caps.ple_layer_index
     if ple_index is None:
         for c_i, c_entry in enumerate(prompt_cache):
-            if isinstance(c_entry, ArraysCache) and len(c_entry.cache) >= 4:
+            if _is_arrays_cache(c_entry) and len(c_entry.cache) >= 4:
                 ple_index = c_i
                 break
     if ple_index is None:
@@ -3915,7 +4049,7 @@ def extract_omlx_mhsp_page(
     hc = int(_cfg_get(text_args, "hc_count", 0))
     if hc <= 0:
         ple_entry = prompt_cache[ple_index]
-        if isinstance(ple_entry, ArraysCache) and len(ple_entry.cache) >= 4 and ple_entry[2] is not None:
+        if _is_arrays_cache(ple_entry) and len(ple_entry.cache) >= 4 and ple_entry[2] is not None:
             hc = max(1, int(ple_entry[2].shape[-1]) // hidden)
         else:
             hc = 1
@@ -3929,7 +4063,7 @@ def extract_omlx_mhsp_page(
         idx_kpool = int(idx_mod.compress_ratio)
     else:
         first_qsa_cache = prompt_cache[caps.global_layers[0]]
-        if isinstance(first_qsa_cache, CacheList) and len(first_qsa_cache.caches) >= 2 and first_qsa_cache[1].keys is not None:
+        if _is_cache_list(first_qsa_cache) and len(first_qsa_cache.caches) >= 2 and first_qsa_cache[1].keys is not None:
             idx_hd = int(first_qsa_cache[1].keys.shape[-1])
             idx_kpool = int(_cfg_get(text_args, "indexer_compress_ratio", 4))
         else:
@@ -3954,7 +4088,7 @@ def extract_omlx_mhsp_page(
     for lid in range(n_layers):
         entry = prompt_cache[lid]
         if lid in caps.global_layers:
-            if isinstance(entry, CacheList):
+            if _is_cache_list(entry):
                 kv_c, idx_c = entry[0], entry[1]
             else:
                 kv_c, idx_c = entry, None
@@ -3972,7 +4106,7 @@ def extract_omlx_mhsp_page(
                 eval_list.extend((raw_k_mx, blk_v_mx))
             pending_qsa[lid] = (k_s, v_s, raw_k_mx, blk_v_mx)
         else:
-            if not isinstance(entry, ArraysCache) or len(entry.cache) < 2:
+            if not _is_arrays_cache(entry) or len(entry.cache) < 2:
                 raise MongrelKVCompatibilityError(
                     f"MHSP GDN layer {lid} requires populated ArraysCache(size>=2)"
                 )
@@ -4212,14 +4346,14 @@ def extract_omlx_chsp_page(
     pending_attn: list[tuple[int, mx.array, mx.array]] = []
     eval_list: list[mx.array] = []
     for c_idx, entry in enumerate(prompt_cache):
-        if isinstance(entry, ArraysCache):
+        if _is_arrays_cache(entry):
             if len(entry.cache) < 2 or entry[0] is None or entry[1] is None:
                 raise MongrelKVCompatibilityError(f"CHSP Mamba cache[{c_idx}] is empty")
             conv_mx = entry[0][0].astype(mx.float32)
             ssm_mx = entry[1][0].astype(mx.float32)
             pending_mamba.append((conv_mx, ssm_mx))
             eval_list.extend((conv_mx, ssm_mx))
-        elif isinstance(entry, KVCache) and not isinstance(entry, RotatingKVCache):
+        elif _is_plain_kv_cache(entry):
             k_s, v_s = _stage_kv_entry_f32(entry, c_idx)
             pending_attn.append((c_idx, k_s, v_s))
             eval_list.extend((k_s, v_s))

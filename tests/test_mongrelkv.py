@@ -3270,6 +3270,345 @@ class TestOMLXMongrelKV(unittest.TestCase):
         self.assertIsNone(c1.values)
         self.assertEqual(c1.offset, 0)
 
+    def test_vlm_gemma4_end_to_end_engine_cache_dtype_and_chunked_prefill(
+        self,
+    ) -> None:
+        """Regression test for VLMModelAdapter + VLMBatchedEngine Gemma-4 MongrelKV path.
+
+        Covers:
+        - VLMBatchedEngine.generate / stream_generate / chat / stream_chat forwarding mongrel_kv
+        - mlx_vlm.models.cache KVCache / RotatingKVCache recognition during hydration & extraction
+        - VLMModelAdapter + 4-bit quantized bfloat16 dtype inference (never falling back to fp32)
+        - End-to-end Scheduler + BatchGenerator (normal + chunked prefill) token-exact parity
+        - In-RAM hydrated cache reuse and cold-request isolation
+        - MONGRELKV_MAX_BLOB_BYTES exact-minimum hint from MongrelKVPageCache._read_page_bundle
+        """
+        import asyncio
+        from unittest import mock
+
+        from mlx_vlm.models.gemma4 import Model as VlmGemma4Model
+        from mlx_vlm.models.gemma4.config import ModelConfig, TextConfig, VisionConfig
+
+        from omlx.engine.vlm import VLMBatchedEngine, _VLMPreparedPrompt
+        from omlx.engine_core import AsyncEngineCore, EngineConfig
+        from omlx.models.vlm import VLMModelAdapter
+
+        mx.random.seed(42)
+        layer_types = [
+            "full_attention" if i in (2, 5) else "sliding_attention" for i in range(6)
+        ]
+        tcfg = TextConfig(
+            hidden_size=64,
+            num_hidden_layers=6,
+            intermediate_size=64,
+            num_attention_heads=4,
+            head_dim=32,
+            global_head_dim=64,
+            num_key_value_heads=2,
+            num_global_key_value_heads=2,
+            num_kv_shared_layers=0,
+            hidden_size_per_layer_input=0,
+            vocab_size=64,
+            sliding_window=16,
+            sliding_window_pattern=3,
+            layer_types=layer_types,
+            attention_k_eq_v=True,
+            use_double_wide_mlp=False,
+            rope_parameters={
+                "sliding_attention": {"rope_theta": 10000.0, "rope_type": "default"},
+                "full_attention": {
+                    "rope_theta": 1_000_000.0,
+                    "partial_rotary_factor": 0.25,
+                    "rope_type": "proportional",
+                },
+            },
+        )
+        vcfg = VisionConfig(
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            head_dim=16,
+            global_head_dim=16,
+        )
+        mcfg = ModelConfig(
+            text_config=tcfg, vision_config=vcfg, hidden_size=64, vocab_size=64
+        )
+        vlm_model = VlmGemma4Model(mcfg)
+        nn.quantize(vlm_model.language_model, group_size=32, bits=4)
+        vlm_model.language_model.set_dtype(mx.bfloat16)
+        adapter = VLMModelAdapter(vlm_model)
+
+        # 1. Dtype inference must see bfloat16 through VLMModelAdapter + QuantizedEmbedding.
+        self.assertEqual(omlx_mk._infer_model_dtype(adapter), mx.bfloat16)
+        self.assertEqual(omlx_mk._infer_model_dtype_name_pure(adapter), "bfloat16")
+
+        doc_tokens = [2] + list(range(10, 29))  # 20 tokens > sliding_window=16
+        query_tokens = [2, 30, 31, 32, 33]
+
+        # 2. Live extraction must accept mlx_vlm.models.cache KVCache instances.
+        doc_cache = adapter.make_cache()
+        _ = adapter(mx.array([doc_tokens], dtype=mx.int32), cache=doc_cache)
+        mx.eval([c.state for c in doc_cache])
+        blob = omlx_mk.extract_omlx_mkkv_page(
+            adapter,
+            doc_cache,
+            version=2,
+            scope="generic_global",
+            quant=KvQuantKind.BF16,
+            last_layer_q8=False,
+        )
+
+        # Build direct hydrated reference vs cold (no-page) greedy continuations.
+        ref_cache = adapter.make_cache()
+        for lid in (2, 5):
+            off = doc_cache[lid].offset
+            ref_cache[lid].update_and_fetch(
+                doc_cache[lid].keys[:, :, :off, :],
+                doc_cache[lid].values[:, :, :off, :],
+            )
+        ref_logits = adapter(mx.array([query_tokens], dtype=mx.int32), cache=ref_cache)
+        ref_toks = [int(mx.argmax(ref_logits[0, -1, :]).item())]
+        for _ in range(3):
+            lg = adapter(mx.array([[ref_toks[-1]]], dtype=mx.int32), cache=ref_cache)
+            ref_toks.append(int(mx.argmax(lg[0, -1, :]).item()))
+
+        cold_cache = adapter.make_cache()
+        cold_logits = adapter(
+            mx.array([query_tokens], dtype=mx.int32), cache=cold_cache
+        )
+        cold_toks = [int(mx.argmax(cold_logits[0, -1, :]).item())]
+        for _ in range(3):
+            lg = adapter(mx.array([[cold_toks[-1]]], dtype=mx.int32), cache=cold_cache)
+            cold_toks.append(int(mx.argmax(lg[0, -1, :]).item()))
+        self.assertNotEqual(
+            ref_toks,
+            cold_toks,
+            "Test setup requires hydrated memory to change model output",
+        )
+        ref_str = " ".join(str(t) for t in ref_toks)
+        cold_str = " ".join(str(t) for t in cold_toks)
+
+        class _DummyTok:
+            eos_token_ids = {63}
+            eos_token_id = 63
+
+            def encode(self, s, add_special_tokens=True):
+                return [int(x) for x in str(s).split() if x.isdigit()] or [2]
+
+            def decode(self, ids):
+                return " ".join(str(x) for x in ids)
+
+            @property
+            def detokenizer(self):
+                class _Detok:
+                    def __init__(self):
+                        self.toks: list[int] = []
+                        self._last = ""
+
+                    def reset(self):
+                        self.toks = []
+                        self._last = ""
+
+                    def add_token(self, t):
+                        self.toks.append(t)
+                        self._last = f"{t} "
+
+                    def finalize(self):
+                        self._last = ""
+
+                    @property
+                    def last_segment(self):
+                        return self._last
+
+                    @property
+                    def text(self):
+                        return " ".join(str(x) for x in self.toks)
+
+                return _Detok()
+
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td)
+            (pdir / "doc.mkkv").write_bytes(blob)
+            pcache = omlx_mk.MongrelKVPageCache()
+
+            # 3. Verify exact-minimum MONGRELKV_MAX_BLOB_BYTES override hint in _read_page_bundle.
+            with mock.patch.dict(os.environ, {"MONGRELKV_MAX_BLOB_BYTES": "128"}):
+                with self.assertRaises(InvalidRequestError) as cm:
+                    prepare_mongrelkv_injection(
+                        MongrelKVRequestOptions(page="doc.mkkv", pos_offset=0),
+                        allowed_dir=pdir,
+                        model=adapter,
+                        model_key="gemma4-vlm-e2e",
+                        num_prompt_tokens=len(query_tokens),
+                        page_cache=pcache,
+                    )
+                self.assertIn(f"at least {len(blob)}", str(cm.exception))
+
+            prep = prepare_mongrelkv_injection(
+                MongrelKVRequestOptions(page="doc.mkkv", pos_offset=0),
+                allowed_dir=pdir,
+                model=adapter,
+                model_key="gemma4-vlm-e2e",
+                num_prompt_tokens=len(query_tokens),
+                page_cache=pcache,
+            )
+
+            # 4. Hydration on mlx_vlm caches preserves bfloat16 & tracks/guards SWA layers.
+            pc0, rem0, cached0, sum0 = hydrate_omlx_prompt_cache(
+                adapter, query_tokens, prep, page_cache=pcache
+            )
+            self.assertEqual(rem0, query_tokens)
+            self.assertEqual(cached0, len(doc_tokens))
+            self.assertEqual(sum0.populated_layers, (2, 5))
+            self.assertEqual(sum0.untouched_swa_layers, (0, 1, 3, 4))
+            self.assertEqual(pc0[2].keys.dtype, mx.bfloat16)
+            self.assertEqual(pc0[5].keys.dtype, mx.bfloat16)
+            self.assertEqual(pc0[0].offset, 0)
+            self.assertIsNone(pc0[0].keys)
+
+            # Dirty mlx_vlm RotatingKVCache must fail closed at pos_offset=0.
+            dirty_cache = adapter.make_cache()
+            dirty_cache[0].update_and_fetch(
+                mx.zeros((1, 2, 1, 32), dtype=mx.bfloat16),
+                mx.zeros((1, 2, 1, 32), dtype=mx.bfloat16),
+            )
+            with self.assertRaises(MongrelKVCompatibilityError):
+                hydrate_omlx_prompt_cache(
+                    adapter,
+                    query_tokens,
+                    prep,
+                    prompt_cache=dirty_cache,
+                    page_cache=pcache,
+                )
+
+            # Expired mlx_vlm RotatingKVCache must be reset at pos_offset>0 when n_tokens >= max_size.
+            prep_off = prepare_mongrelkv_injection(
+                MongrelKVRequestOptions(page="doc.mkkv", pos_offset=2),
+                allowed_dir=pdir,
+                model=adapter,
+                model_key="gemma4-vlm-e2e",
+                num_prompt_tokens=len(query_tokens),
+                page_cache=pcache,
+            )
+            pc_off, rem_off, cached_off, _ = hydrate_omlx_prompt_cache(
+                adapter, query_tokens, prep_off, page_cache=pcache
+            )
+            self.assertEqual(rem_off, query_tokens[2:])
+            self.assertEqual(cached_off, 2 + len(doc_tokens))
+            self.assertEqual(pc_off[0].offset, 0)
+            self.assertIsNone(pc_off[0].keys)
+            self.assertEqual(pc_off[2].offset, 2 + len(doc_tokens))
+
+            # 5. Full VLMBatchedEngine (generate, stream_generate, chat, stream_chat) + chunked prefill.
+            async def _run_engine_checks(
+                *, chunked_prefill: bool, prefill_step_size: int
+            ) -> None:
+                eng = VLMBatchedEngine("gemma4-vlm-test", enable_thinking=False)
+                eng._loaded = True
+                eng._vlm_model = vlm_model
+                eng._adapter = adapter
+                eng._tokenizer = _DummyTok()
+                eng._diffusion_family = None
+                eng._model_type = "gemma4"
+                eng._engine = AsyncEngineCore(
+                    model=adapter,
+                    tokenizer=_DummyTok(),
+                    config=EngineConfig(
+                        model_name="gemma4-vlm-test",
+                        scheduler_config=SchedulerConfig(
+                            max_num_seqs=2,
+                            prefill_step_size=prefill_step_size,
+                            chunked_prefill=chunked_prefill,
+                            paged_ssd_cache_dir=None,
+                        ),
+                    ),
+                )
+                await eng._engine.engine.start()
+                try:
+                    # Non-streaming generate()
+                    g1 = await eng.generate(
+                        prompt=list(query_tokens),
+                        max_tokens=4,
+                        temperature=0.0,
+                        mongrel_kv=prep,
+                        bypass_prefix_cache=True,
+                        skip_cache_store=True,
+                    )
+                    self.assertEqual(g1.text.strip(), ref_str)
+                    self.assertEqual(g1.cached_tokens, len(doc_tokens))
+                    hits_after_g1 = pcache.stats["hydrated_hits"]
+
+                    # Streaming stream_generate() — must also hit hydrated cache
+                    s_last = None
+                    async for chunk in eng.stream_generate(
+                        prompt=list(query_tokens),
+                        max_tokens=4,
+                        temperature=0.0,
+                        mongrel_kv=prep,
+                        bypass_prefix_cache=True,
+                        skip_cache_store=True,
+                    ):
+                        s_last = chunk
+                    self.assertIsNotNone(s_last)
+                    self.assertEqual(s_last.text.strip(), ref_str)
+                    self.assertEqual(s_last.cached_tokens, len(doc_tokens))
+                    self.assertGreater(pcache.stats["hydrated_hits"], hits_after_g1)
+
+                    # Chat & stream_chat with prepared text-only prompt
+                    prepared_prompt = _VLMPreparedPrompt(
+                        prompt="query", token_ids=list(query_tokens)
+                    )
+                    c1 = await eng.chat(
+                        messages=[{"role": "user", "content": "query"}],
+                        max_tokens=4,
+                        temperature=0.0,
+                        _prepared_prompt=prepared_prompt,
+                        mongrel_kv=prep,
+                        bypass_prefix_cache=True,
+                        skip_cache_store=True,
+                    )
+                    self.assertEqual(c1.text.strip(), ref_str)
+                    self.assertEqual(c1.cached_tokens, len(doc_tokens))
+
+                    sc_last = None
+                    async for chunk in eng.stream_chat(
+                        messages=[{"role": "user", "content": "query"}],
+                        max_tokens=4,
+                        temperature=0.0,
+                        _prepared_prompt=prepared_prompt,
+                        mongrel_kv=prep,
+                        bypass_prefix_cache=True,
+                        skip_cache_store=True,
+                    ):
+                        sc_last = chunk
+                    self.assertIsNotNone(sc_last)
+                    self.assertEqual(sc_last.text.strip(), ref_str)
+                    self.assertEqual(sc_last.cached_tokens, len(doc_tokens))
+
+                    # Cold follow-up request must not see injected memory
+                    cold_out = await eng.generate(
+                        prompt=list(query_tokens),
+                        max_tokens=4,
+                        temperature=0.0,
+                        bypass_prefix_cache=True,
+                        skip_cache_store=True,
+                    )
+                    self.assertEqual(cold_out.text.strip(), cold_str)
+                    self.assertEqual(cold_out.cached_tokens, 0)
+                finally:
+                    await eng._engine.stop()
+
+            asyncio.run(_run_engine_checks(chunked_prefill=False, prefill_step_size=64))
+            asyncio.run(_run_engine_checks(chunked_prefill=True, prefill_step_size=2))
+
+            # 6. Diffusion VLM guard rejects mongrel_kv fail-closed.
+            diff_eng = VLMBatchedEngine("diff-test", enable_thinking=False)
+            diff_eng._diffusion_family = "block"
+            with self.assertRaises(InvalidRequestError):
+                diff_eng._validate_diffusion_request(kwargs={"mongrel_kv": prep})
+
 
 if __name__ == "__main__":
     unittest.main()
