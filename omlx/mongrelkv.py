@@ -162,7 +162,7 @@ DEFAULT_DIGEST_CACHE_MAX_BYTES = 16 * 1024 * 1024
 DEFAULT_IMMUTABLE_CACHE_MAX_ENTRIES = 16
 DEFAULT_IMMUTABLE_CACHE_MAX_BYTES = 64 * 1024 * 1024
 DEFAULT_HYDRATED_CACHE_MAX_ENTRIES = 16
-DEFAULT_HYDRATED_CACHE_MAX_BYTES = 256 * 1024 * 1024
+DEFAULT_HYDRATED_CACHE_MAX_BYTES = 2 * 1024 * 1024 * 1024
 
 MONGRELKV_SALT_PREFIX = "mongrelkv:"
 STANDARD_SALT_PREFIX = "standard:"
@@ -1896,7 +1896,12 @@ class MongrelKVPageCache:
             allowed_dir, str(path)
         )
         try:
-            max_blob = int(_mk_sec.MAX_MONGREL_KV_BLOB_BYTES)
+            resolve_blob = getattr(_mk_sec, "resolve_max_blob_bytes", None)
+            max_blob = (
+                int(resolve_blob())
+                if callable(resolve_blob)
+                else int(_mk_sec.MAX_MONGREL_KV_BLOB_BYTES)
+            )
             raw_blob = _mk_sec._read_confined_leaf(
                 parent_fd, leaf, max_blob, str(path), optional=False
             )
