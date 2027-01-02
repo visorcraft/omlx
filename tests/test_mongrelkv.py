@@ -5988,6 +5988,131 @@ class TestOMLXMongrelKV(unittest.TestCase):
             )
             self.assertEqual(len(pc_imm.immutable_path_cache), 0)
 
+    def test_scheduler_join_growth_and_retry_rehydrate_mongrelkv(self):
+        from collections import deque
+        from unittest import mock
+        from omlx.request import Request, RequestStatus, SamplingParams
+        from omlx.scheduler import Scheduler
+
+        sp = SamplingParams()
+        sched = Scheduler.__new__(Scheduler)
+        sched.model = SimpleNamespace()
+        sched.running = {}
+        sched.prefilling = []
+        sched._prefill_states = {}
+        sched._vlm_mtp_active = set()
+        sched._prefix_cache_prepared = set()
+        sched._specprefill_active_request_id = None
+        sched.requests = {}
+        sched.waiting = deque()
+        sched._prefill_retry_counts = {}
+        sched._memory_requeue_counts = {}
+
+        mk_active = SimpleNamespace(
+            total_tokens=100,
+            page=SimpleNamespace(n_tokens=100),
+            pages=(),
+        )
+        mk_prefill = SimpleNamespace(
+            total_tokens=200,
+            page=SimpleNamespace(n_tokens=200),
+            pages=(),
+        )
+
+        req_banked = Request(
+            request_id="r-banked",
+            prompt="a",
+            sampling_params=sp,
+            prompt_token_ids=[1, 2, 3],
+            num_prompt_tokens=3,
+        )
+        req_banked.batch_uid = 10
+        req_banked.output_token_ids = [4]
+        req_banked.mongrel_kv = mk_active
+
+        req_unbanked = Request(
+            request_id="r-unbanked",
+            prompt="b",
+            sampling_params=sp,
+            prompt_token_ids=[1, 2],
+            num_prompt_tokens=2,
+        )
+        req_unbanked.batch_uid = 11
+        req_unbanked.mongrel_kv = mk_active
+
+        req_prefill = Request(
+            request_id="r-prefill",
+            prompt="c",
+            sampling_params=sp,
+            prompt_token_ids=[1, 2, 3, 4],
+            num_prompt_tokens=4,
+        )
+        req_prefill.mongrel_kv = mk_prefill
+
+        sched.running = {10: req_banked, 11: req_unbanked}
+        sched.prefilling = [req_prefill]
+        sched._prefill_states["r-prefill"] = SimpleNamespace(
+            cache=[], base_size=200, tokens_processed=2
+        )
+        sched.batch_generator = SimpleNamespace(
+            _generation_batch=SimpleNamespace(uids=[10], prompt_cache=[])
+        )
+        sched.memory_monitor = SimpleNamespace(
+            estimate_prompt_kv_bytes=lambda cells, chunk_tokens=1: int(cells)
+        )
+
+        captured = {}
+
+        def _fake_join_growth_cells(caches, lengths, joining, *, banked_cells, pending_rows):
+            captured["lengths"] = list(lengths)
+            captured["joining"] = joining
+            captured["banked_cells"] = banked_cells
+            captured["pending_rows"] = list(pending_rows)
+            return sum(lengths) + joining
+
+        with (
+            mock.patch("omlx.scheduler.make_prompt_cache", return_value=[]),
+            mock.patch("omlx.scheduler.join_growth_cells", side_effect=_fake_join_growth_cells),
+        ):
+            out = sched._join_growth_bytes(50)
+
+        # r-banked: 3+1+100=104, r-unbanked: 2+100=102, r-prefill: 4+200=204
+        self.assertEqual(captured["lengths"], [104, 102, 204])
+        self.assertEqual(captured["banked_cells"], 104)
+        self.assertEqual(captured["pending_rows"], [(102, 101), (204, 202)])
+        self.assertEqual(out, 104 + 102 + 204 + 50)
+
+        # Retry/reprefill paths must discard _prefix_cache_prepared for MongrelKV requests
+        # so the next schedule re-hydrates the pages, while leaving plain requests untouched.
+        req_mk_retry = Request(
+            request_id="mk-retry", prompt="hi", sampling_params=sp, prompt_token_ids=[1, 2]
+        )
+        req_mk_retry.mongrel_kv = mk_active
+        req_mk_retry.prompt_cache = ["hydrated"]
+        req_plain_retry = Request(
+            request_id="plain-retry", prompt="hi", sampling_params=sp, prompt_token_ids=[1, 2]
+        )
+        req_plain_retry.prompt_cache = ["plain"]
+        sched._prefix_cache_prepared.update({"mk-retry", "plain-retry"})
+
+        sched._requeue_prefill_retry(req_mk_retry)
+        sched._requeue_prefill_retry(req_plain_retry)
+        self.assertNotIn("mk-retry", sched._prefix_cache_prepared)
+        self.assertTrue(req_mk_retry.bypass_prefix_cache)
+        self.assertIsNone(req_mk_retry.prompt_cache)
+        self.assertIn("plain-retry", sched._prefix_cache_prepared)
+
+        req_mk_reset = Request(
+            request_id="mk-reset", prompt="hi", sampling_params=sp, prompt_token_ids=[1, 2]
+        )
+        req_mk_reset.mongrel_kv = mk_active
+        req_mk_reset.prompt_cache = ["hydrated"]
+        sched._prefix_cache_prepared.add("mk-reset")
+        sched._reset_request_for_reprefill(req_mk_reset)
+        self.assertNotIn("mk-reset", sched._prefix_cache_prepared)
+        self.assertEqual(req_mk_reset.status, RequestStatus.WAITING)
+        self.assertIsNone(req_mk_reset.prompt_cache)
+
 
 if __name__ == "__main__":
     unittest.main()

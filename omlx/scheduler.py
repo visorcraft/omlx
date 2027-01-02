@@ -14603,13 +14603,19 @@ class Scheduler:
             )
         return _JOIN_WAIT
 
+    def _effective_kv_tokens(self, request: Request) -> int:
+        total = request.num_tokens
+        if request.mongrel_kv is not None:
+            total += self._mongrel_kv_page_tokens(request.mongrel_kv)
+        return total
+
     def _join_growth_bytes(self, prompt_tokens: int) -> int:
         running = [
             r
             for r in self.running.values()
             if r.batch_uid not in self._vlm_mtp_active
         ]
-        lengths = [r.num_tokens for r in (*running, *self.prefilling)]
+        lengths = [self._effective_kv_tokens(r) for r in (*running, *self.prefilling)]
         if not lengths:
             return 0
         rows, width = len(lengths) + 1, max(prompt_tokens, *lengths)
@@ -14619,14 +14625,22 @@ class Scheduler:
         ):
             return 0
         generation = self.batch_generator._generation_batch
-        banked = sum(r.num_tokens for r in running if r.batch_uid in generation.uids)
+        banked = sum(
+            self._effective_kv_tokens(r)
+            for r in running
+            if r.batch_uid in generation.uids
+        )
         pending = [
-            (r.num_tokens, r.num_tokens - 1)
+            (eff_len, max(0, eff_len - 1))
             for r in running
             if r.batch_uid not in generation.uids
+            for eff_len in (self._effective_kv_tokens(r),)
         ]
         pending.extend(
-            (r.num_tokens, _prefill_cache_cells(self._prefill_states[r.request_id]))
+            (
+                self._effective_kv_tokens(r),
+                _prefill_cache_cells(self._prefill_states[r.request_id]),
+            )
             for r in self.prefilling
         )
         cells = join_growth_cells(
@@ -17101,6 +17115,7 @@ class Scheduler:
         request.remaining_tokens = request.prompt_token_ids
         request.block_table = None
         request.shared_prefix_blocks = 0
+        request.pending_prefix_cache_tokens = None
         request.output_token_ids = []
         request.output_text = ""
         request.num_computed_tokens = 0
@@ -17109,6 +17124,8 @@ class Scheduler:
         request.think_prefix_sent = False
         # Indices were scored against the pre-reset cached_tokens.
         request.specprefill_indices = None
+        if request.mongrel_kv is not None:
+            self._prefix_cache_prepared.discard(request.request_id)
 
     def _collect_corruption_retry_requests(self) -> list[Request]:
         """Every live request that must be re-prefilled after a cache reset.
@@ -17375,12 +17392,16 @@ class Scheduler:
         request.remaining_tokens = request.prompt_token_ids
         request.block_table = None
         request.shared_prefix_blocks = 0
+        request.pending_prefix_cache_tokens = None
         request.output_token_ids = []
         request.output_text = ""
         request.num_computed_tokens = 0
         request._extracted_cache = None
         request._model_cache_config = None
         request.think_prefix_sent = False
+        if request.mongrel_kv is not None:
+            self._prefix_cache_prepared.discard(request.request_id)
+            request.bypass_prefix_cache = True
 
         # Re-register (the catch site popped it) and requeue at the front. The
         # retry is throttled from its first chunk by the now-populated transient
